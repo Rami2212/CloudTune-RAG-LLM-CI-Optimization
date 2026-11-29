@@ -1,0 +1,214 @@
+name: Main
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**/*.md'
+      - '.vscode/**'
+      - '.githooks/**'
+      - '.devcontainer/**'
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - '.vscode/**'
+      - '.githooks/**'
+      - '.devcontainer/**'
+jobs:
+  test:
+    name: Tests
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+            github.com:443
+            nodejs.org:443
+            release-assets.githubusercontent.com:443
+            objects.githubusercontent.com:443
+            raw.githubusercontent.com:443
+            registry.npmjs.org:443
+            storybook.js.org:443
+            tuf-repo-cdn.sigstore.dev:443
+      - name: Checkout the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Initialize Node.js
+        uses: $/.github/actions/init-node
+      - name: Download passkey providers
+        run: pnpm -F server aaguids
+      - name: Run tests
+        run: pnpm run --parallel -F '*' -F '!loader-tests' '/^test:(?!offline:build$)/'
+        env:
+          FORCE_COLOR: 1
+  size:
+    name: Check Size
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+            github.com:443
+            nodejs.org:443
+            release-assets.githubusercontent.com:443
+            objects.githubusercontent.com:443
+            raw.githubusercontent.com:443
+            registry.npmjs.org:443
+            storybook.js.org:443
+            tuf-repo-cdn.sigstore.dev:443
+      - name: Checkout the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Initialize Node.js
+        uses: $/.github/actions/init-node
+      - name: Copy assets from the demo image
+        run: |
+          IMAGE=$(grep -oE 'ghcr.io/hplush/slowreader-demo@sha256:[0-9a-f]+' Dockerfile)
+          docker create --name demo "$IMAGE" none
+          docker cp demo:/screenshots landings/screenshots
+          docker cp demo:/og.jpg "$RUNNER_TEMP/og.jpg"
+      - name: Build and check size
+        run: node --run test:offline:build
+        env:
+          FORCE_COLOR: 1
+          OG_IMAGE: ${{ runner.temp }}/og.jpg
+  build:
+    name: Image Build
+    if: github.ref == 'refs/heads/main'
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            9236a389bd48b984df91adc1bc924620.r2.cloudflarestorage.com:443
+            api.github.com:443
+            apk.cgr.dev:443
+            auth.docker.io:443
+            cgr.dev:443
+            codeload.github.com:443
+            docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443
+            ghcr.io:443
+            github.com:443
+            nodejs.org:443
+            objects.githubusercontent.com:443
+            pkg-containers.githubusercontent.com:443
+            production.cloudflare.docker.com:443
+            production.cloudfront.docker.com:443
+            raw.githubusercontent.com:443
+            registry-1.docker.io:443
+            registry.npmjs.org:443
+            release-assets.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+      - name: Checkout the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push untagged image
+        id: push
+        run: |
+          # Docker’s own builder can’t rewrite timestamps
+          docker buildx create --use --driver docker-container
+          # Same as release.yml, but staging target and untagged until tests pass
+          docker buildx build --target staging --metadata-file meta.json \
+            --provenance=mode=max,version=v1 \
+            --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            --build-arg COMMIT="$GITHUB_SHA" \
+            --output type=image,name=ghcr.io/hplush/slowreader,push-by-digest=true,push=true,rewrite-timestamp=true \
+            "https://github.com/$GITHUB_REPOSITORY.git#$GITHUB_SHA"
+          echo "digest=$(jq -r '.["containerimage.digest"]' meta.json)" >> "$GITHUB_OUTPUT"
+  tag:
+    name: Image Tag
+    needs: [test, build]
+    permissions:
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag tested image
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          docker buildx imagetools create \
+            --tag ghcr.io/hplush/slowreader:dev ghcr.io/hplush/slowreader@$DIGEST
+  staging:
+    strategy:
+      matrix:
+        domain:
+          - dev.slowreader.app
+          - proxy.dev.slowreader.app
+    name: Deploy ${{ matrix.domain }}
+    needs: tag
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: staging-${{ matrix.domain }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.cloud.hplush.dev:443
+            api.github.com:443
+            github.com:443
+            raw.githubusercontent.com:443
+      - name: Deploy
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DOMAIN: ${{ matrix.domain }}
+        with:
+          script: |
+            let token = await core.getIDToken('https://api.cloud.hplush.dev')
+            let response = await fetch(
+              `https://api.cloud.hplush.dev/deploy/${process.env.DOMAIN}`,
+              { method: 'POST', headers: { authorization: `Bearer ${token}` } }
+            )
+            let answer = await response.text()
+            if (response.ok) core.info(answer)
+            else core.setFailed(`${response.status} ${response.statusText}: ${answer}`)

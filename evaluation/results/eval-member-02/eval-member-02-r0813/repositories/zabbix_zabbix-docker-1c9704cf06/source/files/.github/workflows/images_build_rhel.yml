@@ -1,0 +1,853 @@
+name: Build images (RedHat)
+
+on:
+  release:
+    types: [published]
+  push:
+    branches:
+      - '[0-9]+.[0-9]+'
+      - 'trunk'
+    paths:
+      - 'Dockerfiles/*/rhel/*'
+      - '!Dockerfiles/bridge-adapter/**'
+      - 'build.json'
+      - '!**/README.md'
+      - '!**/README.html'
+      - '.github/workflows/images_build_rhel.yml'
+      - '.github/actions/get-rhel-registry-password/**'
+      - 'templates/entrypoints/**'
+      - '!templates/entrypoints/web-apache-*.sh'
+      - '!templates/entrypoints/lib/apache.sh'
+  workflow_dispatch:
+    inputs:
+      publish_images:
+        description: 'Publish images'
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: rhel-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+env:
+  AUTO_PUSH_IMAGES: ${{ (! contains(fromJSON('["push"]'), github.event_name) && vars.AUTO_PUSH_IMAGES) || (contains(fromJSON('["workflow_dispatch"]'), github.event_name) && inputs.publish_images == 'true' ) }}
+  LATEST_BRANCH: ${{ github.event.repository.default_branch }}
+
+  IMAGES_PREFIX: "zabbix-"
+  BASE_BUILD_NAME: "build-base"
+
+  MATRIX_FILE: "build.json"
+  DOCKERFILES_DIRECTORY: "Dockerfiles"
+
+  REGISTRY: "quay.io"
+  REGISTRY_NAMESPACE: "redhat-isv-containers"
+  PREFLIGHT_IMAGE: "quay.io/opdev/preflight:stable"
+  PFLT_LOGLEVEL: "warn"
+  IMAGE_DIR: "/tmp/images"
+
+  RHEL_BUILD: "true"
+
+jobs:
+  test_entrypoints:
+    name: Test entrypoints
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: templates/entrypoints
+    env:
+      CGO_ENABLED: "0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: templates/entrypoints
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: templates/entrypoints/go.mod
+          cache-dependency-path: templates/entrypoints/go.sum
+
+      - name: Test entrypoints
+        run: |
+          openssl version
+          go test -count=1 ./...
+
+      - name: Build entrypoints
+        run: go build ./cmd/...
+
+  init_build:
+    name: Initialize build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    outputs:
+      platforms: ${{ steps.platform_list.outputs.list }}
+      builders: ${{ steps.builders.outputs.list }}
+      components: ${{ steps.components.outputs.list }}
+      is_default_branch: ${{ steps.branch_info.outputs.is_default_branch }}
+      current_branch: ${{ steps.branch_info.outputs.current_branch }}
+      sha_short: ${{ steps.branch_info.outputs.sha_short }}
+      rhel_projects: ${{ steps.rhel_projects.outputs.list }}
+
+    steps:
+      - name: Block egress traffic
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          disable-sudo: true
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            ${{ env.MATRIX_FILE }}
+            .github
+
+      - name: Check matrix file
+        env:
+          MATRIX_FILE: ${{ env.MATRIX_FILE }}
+        run: |
+          if [[ ! -f "$MATRIX_FILE" ]]; then
+            echo "::error::File $MATRIX_FILE is missing"
+            exit 1
+          fi
+
+      - name: Prepare platform list
+        id: platform_list
+        env:
+          MATRIX_FILE: ${{ env.MATRIX_FILE }}
+        run: |
+          platform_list="$(jq -ce '
+            .platforms.rhel as $rhel | [$rhel.imagePlatforms[] | split("/")[1] | $rhel.runnerLabels[.]]
+          ' "$MATRIX_FILE")"
+
+          echo "::group::Platform List"
+          echo "$platform_list"
+          echo "::endgroup::"
+
+          echo "list=$platform_list" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare component builder list
+        id: builders
+        env:
+          MATRIX_FILE: ${{ env.MATRIX_FILE }}
+        run: |
+          builder_list="$(jq -c '
+            [.components
+             | map_values(select(.platforms | index("rhel")))
+             | values[].builder]
+            | map(select(. != null))
+            | unique
+          ' "$MATRIX_FILE")"
+
+          echo "::group::Component Builder List"
+          echo "$builder_list"
+          echo "::endgroup::"
+
+          echo "list=$builder_list" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Zabbix component list
+        id: components
+        env:
+          MATRIX_FILE: ${{ env.MATRIX_FILE }}
+        run: |
+          component_list="$(jq -c '
+            .components
+            | map_values(select(.platforms | index("rhel")))
+            | keys
+          ' "$MATRIX_FILE")"
+
+          echo "::group::Zabbix Component List"
+          echo "$component_list"
+          echo "::endgroup::"
+
+          echo "list=$component_list" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Red Hat certification projects
+        id: rhel_projects
+        env:
+          MATRIX_FILE: ${{ env.MATRIX_FILE }}
+        run: |
+          projects="$(jq -c '.platforms.rhel.certificationProjects // {}' "$MATRIX_FILE")"
+
+          echo "::group::Red Hat certification projects"
+          echo "$projects"
+          echo "::endgroup::"
+
+          echo "list=$projects" >> "$GITHUB_OUTPUT"
+
+      - name: Get branch info
+        id: branch_info
+        uses: ./.github/actions/get-branch-info
+        with:
+          trunk_git_branch: ${{ env.TRUNK_GIT_BRANCH }}
+
+  build_base:
+    timeout-minutes: 30
+    name: Build ${{ matrix.build }} (${{ matrix.arch }})
+    needs: ["init_build", "test_entrypoints"]
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [build-base]
+        arch: ${{ fromJson(needs.init_build.outputs.platforms) }}
+    runs-on: [self-hosted, linux, "${{ matrix.arch }}"]
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Normalize architecture
+        id: lc
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          echo "arch=${ARCH,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGES_PREFIX }}${{ matrix.build }}
+          tags: |
+            type=sha,suffix=-${{ steps.lc.outputs.arch }}
+
+      - name: Build image
+        id: build_image
+        uses: redhat-actions/buildah-build@719e3c40d8af9790c23eca13f7daa339f2867034 # v3.1.0
+        with:
+          context: ${{ format('{0}/{1}/rhel', env.DOCKERFILES_DIRECTORY, matrix.build) }}
+          layers: false
+          tags: ${{ steps.meta.outputs.tags }}
+          containerfiles: |
+            ${{ env.DOCKERFILES_DIRECTORY }}/${{ matrix.build }}/rhel/Dockerfile
+          extra-args: |
+            --pull
+            --iidfile=${{ github.workspace }}/iidfile
+
+      - name: Save image metadata
+        id: image_metadata
+        env:
+          IMAGE_TAG: ${{ steps.build_image.outputs.image-with-tag }}
+          CACHE_FILE_NAME: ${{ env.BASE_BUILD_NAME }}_${{ matrix.arch }}
+          IIDFILE: ${{ github.workspace }}/iidfile
+        run: |
+          [[ -f "$IIDFILE" ]] || { echo "::error::iidfile is missing: $IIDFILE"; exit 1; }
+
+          TAG_ID="$(<"$IIDFILE")"
+
+          echo "::group::Image metadata"
+          echo "image_tag=$IMAGE_TAG"
+          echo "tag_id=$TAG_ID"
+          echo "cache_file_name=$CACHE_FILE_NAME"
+          echo "::endgroup::"
+
+          printf '%s' "$TAG_ID" > "${CACHE_FILE_NAME}_tag_id"
+          printf '%s' "$IMAGE_TAG" > "${CACHE_FILE_NAME}_tag"
+
+          echo "image_tag_id=$TAG_ID" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: |
+            ${{ env.BASE_BUILD_NAME }}_${{ matrix.arch }}_tag_id
+            ${{ env.BASE_BUILD_NAME }}_${{ matrix.arch }}_tag
+          name: ${{ env.BASE_BUILD_NAME }}-${{ matrix.arch }}-${{ github.run_id }}
+
+      - name: Push image to local storage
+        id: push_image
+        env:
+          IMAGE_TAG: ${{ steps.image_metadata.outputs.image_tag }}
+          IMAGE_TAG_ID: ${{ steps.image_metadata.outputs.image_tag_id }}
+          IMAGE_DIR: ${{ env.IMAGE_DIR }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          [[ -n "$IMAGE_TAG" ]] || { echo "::error::IMAGE_TAG is empty"; exit 1; }
+          [[ -n "$IMAGE_TAG_ID" ]] || { echo "::error::IMAGE_TAG_ID is empty"; exit 1; }
+          [[ -n "$IMAGE_DIR" ]] || { echo "::error::IMAGE_DIR is empty"; exit 1; }
+
+          run_dir="${IMAGE_DIR}/${GITHUB_RUN_ID}"
+          rm -rf "$run_dir"
+          mkdir -p "$run_dir"
+
+          echo "::group::Result"
+          echo "Image ${IMAGE_TAG} location: ${run_dir}/${IMAGE_TAG_ID}"
+          podman push "${IMAGE_TAG}" "dir:${run_dir}/${IMAGE_TAG_ID}"
+          echo "::endgroup::"
+
+      - name: Post build cleanup
+        if: ${{ success() || failure() }}
+        env:
+          IIDFILE: ${{ github.workspace }}/iidfile
+        run: |
+          echo "::group::Cleanup"
+
+          rm -f "$IIDFILE"
+
+          echo "Removing working containers"
+          buildah rm -a 2>/dev/null || true
+
+          echo "Removing container data in storage not controlled by podman"
+          podman system prune --external 2>/dev/null || true
+
+          echo "Removing unused container data"
+          podman container prune -f 2>/dev/null || true
+          podman image prune -f 2>/dev/null || true
+          podman volume prune -f 2>/dev/null || true
+
+          echo "::endgroup::"
+
+      - name: Remove orphaned local image
+        if: ${{ (cancelled() || failure()) && (steps.push_image.outcome == 'failure' || steps.push_image.outcome == 'cancelled') }}
+        env:
+          IMAGE_TAG_ID: ${{ steps.image_metadata.outputs.image_tag_id }}
+        run: rm -rf "$IMAGE_DIR/$GITHUB_RUN_ID/$IMAGE_TAG_ID"
+
+  build_components:
+    timeout-minutes: 90
+    needs: ["build_base", "init_build"]
+    name: Build ${{ matrix.build }} base (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ${{ fromJson(needs.init_build.outputs.builders) }}
+        arch: ${{ fromJson(needs.init_build.outputs.platforms) }}
+    runs-on: [self-hosted, linux, "${{ matrix.arch }}"]
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Normalize architecture
+        id: lc
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          echo "arch=${ARCH,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Download artifact metadata of ${{ env.BASE_BUILD_NAME }}:${{ matrix.arch }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.BASE_BUILD_NAME }}-${{ matrix.arch }}-${{ github.run_id }}
+
+      - name: Pull ${{ env.BASE_BUILD_NAME }}:${{ matrix.arch }} image from local storage
+        id: base_build
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+          BASE_IMAGE: ${{ env.BASE_BUILD_NAME }}
+          IMAGES_PREFIX: ${{ env.IMAGES_PREFIX }}
+          IMAGE_DIR: ${{ env.IMAGE_DIR }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          tag_id_file="${BASE_IMAGE}_${MATRIX_ARCH}_tag_id"
+          tag_file="${BASE_IMAGE}_${MATRIX_ARCH}_tag"
+
+          [[ -f "$tag_id_file" ]] || { echo "::error::Missing file: $tag_id_file"; exit 1; }
+          [[ -f "$tag_file" ]] || { echo "::error::Missing file: $tag_file"; exit 1; }
+          [[ -n "$IMAGE_DIR" ]] || { echo "::error::IMAGE_DIR is empty"; exit 1; }
+
+          BASE_TAG_ID="$(<"$tag_id_file")"
+          BASE_IMAGE_TAG="$(<"$tag_file")"
+
+          run_dir="${IMAGE_DIR}/${GITHUB_RUN_ID}"
+
+          echo "::group::Pull image"
+          echo "podman pull dir:${run_dir}/${BASE_TAG_ID}"
+          podman pull "dir:${run_dir}/${BASE_TAG_ID}"
+          echo "::endgroup::"
+
+          echo "::group::Tag image"
+          echo "podman tag ${BASE_TAG_ID} ${BASE_IMAGE_TAG}"
+          podman tag "${BASE_TAG_ID}" "${BASE_IMAGE_TAG}"
+          echo "::endgroup::"
+
+          DIGEST="$(podman inspect "${BASE_TAG_ID}" --format '{{ .Digest }}')"
+          [[ -n "$DIGEST" && "$DIGEST" != "<no value>" ]] || { echo "::error::Image digest is empty"; exit 1; }
+
+          BASE_BUILD_IMAGE="${IMAGES_PREFIX}${BASE_IMAGE}@${DIGEST}"
+
+          echo "::group::SHA256 tag"
+          echo "base_build_image=${BASE_BUILD_IMAGE}"
+          echo "::endgroup::"
+
+          echo "base_build_image=${BASE_BUILD_IMAGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGES_PREFIX }}${{ matrix.build }}
+          tags: |
+            type=sha,suffix=-${{ steps.lc.outputs.arch }}
+
+      - name: Build image
+        id: build_image
+        uses: redhat-actions/buildah-build@719e3c40d8af9790c23eca13f7daa339f2867034 # v3.1.0
+        with:
+          context: ${{ format('{0}/{1}/rhel', env.DOCKERFILES_DIRECTORY, matrix.build) }}
+          layers: false
+          tags: ${{ steps.meta.outputs.tags }}
+          containerfiles: |
+            ${{ env.DOCKERFILES_DIRECTORY }}/${{ matrix.build }}/rhel/Dockerfile
+          build-args: BUILD_BASE_IMAGE=localhost/${{ steps.base_build.outputs.base_build_image }}
+          extra-args: |
+            --iidfile=${{ github.workspace }}/iidfile
+            --build-context sources=./sources/
+            --build-context config_templates=./templates/config/
+            --build-context patches=./templates/patches/
+            --build-context sbom=./templates/sbom/
+
+      - name: Save image metadata
+        id: image_metadata
+        env:
+          IMAGE_TAG: ${{ steps.build_image.outputs.image-with-tag }}
+          CACHE_FILE_NAME: ${{ matrix.build }}_${{ matrix.arch }}
+          IIDFILE: ${{ github.workspace }}/iidfile
+        run: |
+          [[ -f "$IIDFILE" ]] || { echo "::error::iidfile is missing: $IIDFILE"; exit 1; }
+
+          TAG_ID="$(<"$IIDFILE")"
+
+          echo "::group::Image metadata"
+          echo "image_tag=$IMAGE_TAG"
+          echo "tag_id=$TAG_ID"
+          echo "cache_file_name=$CACHE_FILE_NAME"
+          echo "::endgroup::"
+
+          printf '%s' "$TAG_ID" > "${CACHE_FILE_NAME}_tag_id"
+          printf '%s' "$IMAGE_TAG" > "${CACHE_FILE_NAME}_tag"
+
+          echo "image_tag_id=$TAG_ID" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: |
+            ${{ matrix.build }}_${{ matrix.arch }}_tag_id
+            ${{ matrix.build }}_${{ matrix.arch }}_tag
+          name: ${{ matrix.build }}-${{ matrix.arch }}-${{ github.run_id }}
+
+      - name: Push image to local storage
+        id: push_image
+        env:
+          IMAGE_TAG: ${{ steps.image_metadata.outputs.image_tag }}
+          IMAGE_TAG_ID: ${{ steps.image_metadata.outputs.image_tag_id }}
+          IMAGE_DIR: ${{ env.IMAGE_DIR }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          [[ -n "$IMAGE_TAG" ]] || { echo "::error::IMAGE_TAG is empty"; exit 1; }
+          [[ -n "$IMAGE_TAG_ID" ]] || { echo "::error::IMAGE_TAG_ID is empty"; exit 1; }
+          [[ -n "$IMAGE_DIR" ]] || { echo "::error::IMAGE_DIR is empty"; exit 1; }
+
+          run_dir="${IMAGE_DIR}/${GITHUB_RUN_ID}"
+          mkdir -p "$run_dir"
+
+          echo "::group::Result"
+          echo "Image ${IMAGE_TAG} location: ${run_dir}/${IMAGE_TAG_ID}"
+          podman push "${IMAGE_TAG}" "dir:${run_dir}/${IMAGE_TAG_ID}"
+          echo "::endgroup::"
+
+      - name: Post build cleanup
+        if: ${{ success() || failure() }}
+        env:
+          IIDFILE: ${{ github.workspace }}/iidfile
+        run: |
+          echo "::group::Cleanup"
+
+          rm -f "$IIDFILE"
+
+          echo "Removing working containers"
+          buildah rm -a 2>/dev/null || true
+
+          echo "Removing container data in storage not controlled by podman"
+          podman system prune --external 2>/dev/null || true
+
+          echo "Removing unused container data"
+          podman container prune -f 2>/dev/null || true
+          podman image prune -f 2>/dev/null || true
+          podman volume prune -f 2>/dev/null || true
+
+          echo "::endgroup::"
+
+      - name: Remove orphaned local image
+        if: ${{ (cancelled() || failure()) && (steps.push_image.outcome == 'failure' || steps.push_image.outcome == 'cancelled') }}
+        env:
+          IMAGE_TAG_ID: ${{ steps.image_metadata.outputs.image_tag_id }}
+        run: rm -rf "$IMAGE_DIR/$GITHUB_RUN_ID/$IMAGE_TAG_ID"
+
+  build_images:
+    timeout-minutes: 30
+    needs: ["build_components", "init_build"]
+    name: Build ${{ matrix.build }} image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ${{ fromJson(needs.init_build.outputs.components) }}
+        arch: ${{ fromJson(needs.init_build.outputs.platforms) }}
+    runs-on: [self-hosted, linux, "${{ matrix.arch }}"]
+    permissions:
+      contents: read
+    env:
+      RHEL_PROJECT: ${{ fromJSON(needs.init_build.outputs.rhel_projects)[matrix.build] || matrix.build }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Normalize architecture
+        id: platform
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          case "$MATRIX_ARCH" in
+            X64) arch="amd64" ;;
+            ARM64) arch="arm64" ;;
+            *)
+              echo "::error::Unsupported architecture: $MATRIX_ARCH"
+              exit 1
+              ;;
+          esac
+
+          echo "arch=$arch" >> "$GITHUB_OUTPUT"
+
+      - name: Detect build base image
+        id: build_base_image
+        if: ${{ matrix.build != 'snmptraps' }}
+        env:
+          MATRIX_BUILD: ${{ matrix.build }}
+          MATRIX_FILE: ${{ env.MATRIX_FILE }}
+        run: |
+          build_base="$(jq -er --arg build "$MATRIX_BUILD" '.components[$build].builder' "$MATRIX_FILE")"
+          [[ -n "$build_base" && "$build_base" != "null" ]] || { echo "::error::Base image is not defined for $MATRIX_BUILD"; exit 1; }
+
+          echo "::group::Base Build Image"
+          echo "$build_base"
+          echo "::endgroup::"
+
+          echo "build_base=$build_base" >> "$GITHUB_OUTPUT"
+
+      - name: Download artifact metadata of ${{ steps.build_base_image.outputs.build_base }}:${{ matrix.arch }}
+        if: ${{ matrix.build != 'snmptraps' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.build_base_image.outputs.build_base }}-${{ matrix.arch }}-${{ github.run_id }}
+
+      - name: Pull ${{ steps.build_base_image.outputs.build_base }}:${{ matrix.arch }} image
+        id: base_build
+        if: ${{ matrix.build != 'snmptraps' }}
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+          BASE_IMAGE: ${{ steps.build_base_image.outputs.build_base }}
+          IMAGES_PREFIX: ${{ env.IMAGES_PREFIX }}
+          IMAGE_DIR: ${{ env.IMAGE_DIR }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          tag_id_file="${BASE_IMAGE}_${MATRIX_ARCH}_tag_id"
+          tag_file="${BASE_IMAGE}_${MATRIX_ARCH}_tag"
+
+          [[ -f "$tag_id_file" ]] || { echo "::error::Missing file: $tag_id_file"; exit 1; }
+          [[ -f "$tag_file" ]] || { echo "::error::Missing file: $tag_file"; exit 1; }
+          [[ -n "$IMAGE_DIR" ]] || { echo "::error::IMAGE_DIR is empty"; exit 1; }
+
+          base_tag_id="$(<"$tag_id_file")"
+          base_image_tag="$(<"$tag_file")"
+
+          run_dir="${IMAGE_DIR}/${GITHUB_RUN_ID}"
+
+          echo "::group::Pull image"
+          echo "podman pull dir:${run_dir}/${base_tag_id}"
+          podman pull "dir:${run_dir}/${base_tag_id}"
+          echo "::endgroup::"
+
+          echo "::group::Tag image"
+          echo "podman tag ${base_tag_id} ${base_image_tag}"
+          podman tag "${base_tag_id}" "${base_image_tag}"
+          echo "::endgroup::"
+
+          digest="$(podman inspect "${base_tag_id}" --format '{{ .Digest }}')"
+          [[ -n "$digest" && "$digest" != "<no value>" ]] || { echo "::error::Image digest is empty"; exit 1; }
+
+          base_build_image="${IMAGES_PREFIX}${BASE_IMAGE}@${digest}"
+
+          echo "::group::SHA256 tag"
+          echo "digest=${base_build_image}"
+          echo "::endgroup::"
+
+          echo "base_build_image=${base_build_image}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.REGISTRY_NAMESPACE }}/${{ env.RHEL_PROJECT }}
+          tags: |
+            type=sha,format=long
+          flavor: |
+            latest=false
+            suffix=-${{ steps.platform.outputs.arch }}
+
+      - name: Build image
+        id: build_image
+        if: ${{ matrix.build != 'snmptraps' }}
+        uses: redhat-actions/buildah-build@719e3c40d8af9790c23eca13f7daa339f2867034 # v3.1.0
+        with:
+          context: ${{ format('{0}/{1}/rhel', env.DOCKERFILES_DIRECTORY, matrix.build) }}
+          layers: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.revision=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
+            org.opencontainers.image.created=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
+          containerfiles: |
+            ${{ env.DOCKERFILES_DIRECTORY }}/${{ matrix.build }}/rhel/Dockerfile
+          extra-args: |
+            --iidfile=${{ github.workspace }}/iidfile
+            --build-context entrypoints=./templates/entrypoints
+          build-args: |
+            BUILD_BASE_IMAGE=${{ steps.base_build.outputs.base_build_image }}
+
+      - name: Build snmptraps image
+        id: build_image_snmptraps
+        if: ${{ matrix.build == 'snmptraps' }}
+        uses: redhat-actions/buildah-build@719e3c40d8af9790c23eca13f7daa339f2867034 # v3.1.0
+        with:
+          context: ${{ format('{0}/{1}/rhel', env.DOCKERFILES_DIRECTORY, matrix.build) }}
+          layers: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.revision=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
+            org.opencontainers.image.created=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
+          containerfiles: |
+            ${{ env.DOCKERFILES_DIRECTORY }}/${{ matrix.build }}/rhel/Dockerfile
+          extra-args: |
+            --iidfile=${{ github.workspace }}/iidfile
+            --build-context config_templates=./templates/config/snmptraps
+            --build-context entrypoints=./templates/entrypoints
+            --build-context scripts=./templates/scripts/snmptraps
+
+      - name: Get registry credentials
+        id: registry_credentials
+        if: ${{ env.AUTO_PUSH_IMAGES == 'true' }}
+        uses: ./.github/actions/get-rhel-registry-password
+        with:
+          project: ${{ env.RHEL_PROJECT }}
+          api_token: ${{ secrets.REDHAT_API_TOKEN }}
+
+      - name: Log in to ${{ env.REGISTRY }}
+        uses: redhat-actions/podman-login@50c2d9a331bb67c8fdab99b86455fad05e2e3252 # v2.0
+        if: ${{ env.AUTO_PUSH_IMAGES == 'true' }}
+        with:
+          username: ${{ format('redhat-isv-containers+{0}-robot', env.RHEL_PROJECT) }}
+          password: ${{ steps.registry_credentials.outputs.password }}
+          registry: ${{ env.REGISTRY }}
+          auth_file_path: /tmp/.docker_${{ matrix.build }}_${{ matrix.arch }}_${{ needs.init_build.outputs.sha_short }}
+
+      - name: Push architecture image
+        if: ${{ env.AUTO_PUSH_IMAGES == 'true' }}
+        uses: redhat-actions/push-to-registry@94ade333c38ecc0e60e94785125d9a52ca423b37 # v3.0.0
+        with:
+          tags: ${{ steps.meta.outputs.tags }}
+
+      - name: Image digest
+        env:
+          IIDFILE: ${{ github.workspace }}/iidfile
+        run: |
+          [[ -f "$IIDFILE" ]] || { echo "::error::iidfile is missing: $IIDFILE"; exit 1; }
+          tag_id="$(<"$IIDFILE")"
+
+          echo "::group::Image digest"
+          echo "$tag_id"
+          echo "::endgroup::"
+
+      - name: Post build cleanup
+        if: ${{ success() || failure() }}
+        env:
+          IIDFILE: ${{ github.workspace }}/iidfile
+        run: |
+          echo "::group::Cleanup"
+
+          rm -f "$IIDFILE"
+
+          echo "Removing working containers"
+          buildah rm -a 2>/dev/null || true
+
+          echo "Removing container data in storage not controlled by podman"
+          podman system prune --external 2>/dev/null || true
+
+          echo "Removing unused container data"
+          podman container prune -f 2>/dev/null || true
+          podman image prune -f 2>/dev/null || true
+          podman volume prune -f 2>/dev/null || true
+
+          echo "::endgroup::"
+
+  clear_artifacts:
+    timeout-minutes: 10
+    needs: ["build_images", "init_build"]
+    name: Clear images cache (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJson(needs.init_build.outputs.platforms) }}
+    runs-on: [self-hosted, linux, "${{ matrix.arch }}"]
+    if: ${{ needs.build_images.result == 'success' }}
+    permissions: {}
+
+    steps:
+      - name: Remove local image storage for current run
+        run: rm -rf "$IMAGE_DIR/$GITHUB_RUN_ID"
+
+  publish_manifests:
+    timeout-minutes: 45
+    needs: ["build_images", "init_build"]
+    if: ${{ (! contains(fromJSON('["push"]'), github.event_name) && vars.AUTO_PUSH_IMAGES) || (contains(fromJSON('["workflow_dispatch"]'), github.event_name) && inputs.publish_images == 'true' ) }}
+    name: Publish and certify ${{ matrix.build }} manifest
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ${{ fromJson(needs.init_build.outputs.components) }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    env:
+      RHEL_PROJECT: ${{ fromJSON(needs.init_build.outputs.rhel_projects)[matrix.build] }}
+
+    steps:
+      - name: Block egress traffic
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          disable-sudo: true
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            auth.docker.io:443
+            catalog.redhat.com:443
+            github.com:443
+            cdn01.quay.io:443
+            production.cloudfront.docker.com:443
+            quay.io:443
+            registry-1.docker.io:443
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          sparse-checkout: .github/actions
+
+      - name: Get registry credentials
+        id: registry_credentials
+        uses: ./.github/actions/get-rhel-registry-password
+        with:
+          project: ${{ env.RHEL_PROJECT }}
+          api_token: ${{ secrets.REDHAT_API_TOKEN }}
+
+      - name: Generate public tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.REGISTRY_NAMESPACE }}/${{ env.RHEL_PROJECT }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha
+          flavor: |
+            latest=${{ github.event_name == 'release' }}
+
+      - name: Generate AMD64 source tag
+        id: meta_amd64
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.REGISTRY_NAMESPACE }}/${{ env.RHEL_PROJECT }}
+          tags: |
+            type=sha,format=long
+          flavor: |
+            latest=false
+            suffix=-amd64
+
+      - name: Generate ARM64 source tag
+        id: meta_arm64
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.REGISTRY_NAMESPACE }}/${{ env.RHEL_PROJECT }}
+          tags: |
+            type=sha,format=long
+          flavor: |
+            latest=false
+            suffix=-arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ${{ env.REGISTRY }}
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-config
+        with:
+          username: ${{ format('redhat-isv-containers+{0}-robot', env.RHEL_PROJECT) }}
+          password: ${{ steps.registry_credentials.outputs.password }}
+          registry: ${{ env.REGISTRY }}
+
+      - name: Create and push multiarch manifest
+        id: manifest
+        uses: int128/docker-manifest-create-action@a118e9fe12455375d4810aa318c20e6dba77288e # v2.29.0
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-config
+        with:
+          tags: ${{ steps.meta.outputs.tags }}
+          sources: |
+            ${{ steps.meta_amd64.outputs.tags }}
+            ${{ steps.meta_arm64.outputs.tags }}
+
+      - name: Preflight certification
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-config
+          PFLT_CERTIFICATION_COMPONENT_ID: ${{ env.RHEL_PROJECT }}
+          PFLT_PYXIS_API_TOKEN: ${{ secrets.REDHAT_API_TOKEN }}
+          PFLT_ARTIFACTS: ${{ runner.temp }}/preflight-artifacts
+          PFLT_LOGLEVEL: ${{ env.PFLT_LOGLEVEL }}
+          IMAGE_TAG: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+          PREFLIGHT_IMAGE: ${{ env.PREFLIGHT_IMAGE }}
+        run: |
+          mkdir -p "$PFLT_ARTIFACTS"
+
+          echo "::group::Perform certification tests"
+          docker run \
+            --rm \
+            --env PFLT_LOGLEVEL \
+            --env PFLT_ARTIFACTS=/artifacts \
+            --env PFLT_LOGFILE=/artifacts/preflight.log \
+            --env PFLT_CERTIFICATION_COMPONENT_ID \
+            --env PFLT_PYXIS_API_TOKEN \
+            --env PFLT_DOCKERCONFIG=/temp-authfile.json \
+            -v "$PFLT_ARTIFACTS:/artifacts" \
+            -v "$DOCKER_CONFIG/config.json:/temp-authfile.json:ro" \
+            "$PREFLIGHT_IMAGE" check container "$IMAGE_TAG" --submit
+          echo "::endgroup::"

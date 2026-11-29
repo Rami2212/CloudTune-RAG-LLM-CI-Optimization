@@ -45,6 +45,14 @@ class PreparationError(ValueError):
         self.status = status
 
 
+class PreparationRateLimit(PreparationError):
+    """GitHub explicitly throttled the screening client."""
+
+    def __init__(self, reason: str, *, http_status: int):
+        super().__init__(reason, "rate_limited")
+        self.http_status = http_status
+
+
 class ActionsLoader(yaml.SafeLoader):
     """Parse GitHub Actions 'on' as a string while retaining duplicate-key checks."""
 
@@ -214,15 +222,30 @@ class GitHubReader:
                 with urllib.request.urlopen(request, timeout=35) as response:
                     return json.loads(response.read())
             except urllib.error.HTTPError as error:
-                # Retry transient service/rate-limit responses, but do not retry
-                # permanent authorization or missing-repository errors.
-                if error.code not in {429, 500, 502, 503, 504} or attempt == 2:
-                    raise PreparationError(f"GitHub API HTTP {error.code}: {api_path}", "api_error") from error
-                last_error = error
+                body = error.read(2048).decode("utf-8", errors="replace").lower()
+                remaining = error.headers.get("X-RateLimit-Remaining", "")
+                rate_limited = (error.code == 429 or
+                                (error.code == 403 and (remaining == "0" or
+                                 error.headers.get("Retry-After") is not None or
+                                 "rate limit" in body or "secondary rate" in body or
+                                 "abuse detection" in body)))
+                if rate_limited:
+                    error.close()
+                    raise PreparationRateLimit(
+                        f"GitHub API rate limit HTTP {error.code}: {api_path}",
+                        http_status=error.code) from None
                 error.close()
-            except (urllib.error.URLError, TimeoutError, IncompleteRead) as error:
+                last_error = error
                 if attempt == 2:
-                    raise PreparationError(f"GitHub API connection failed for {api_path}", "api_error") from error
+                    raise PreparationError(
+                        f"GitHub API HTTP {error.code} after 3 attempts: {api_path}",
+                        "api_error") from None
+            except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead,
+                    json.JSONDecodeError) as error:
+                if attempt == 2:
+                    raise PreparationError(
+                        f"GitHub API connection failed after 3 attempts for {api_path}",
+                        "api_error") from None
                 last_error = error
             time.sleep(0.5 * (2 ** attempt))
         raise PreparationError(f"GitHub API request failed for {api_path}: {type(last_error).__name__}",
@@ -239,6 +262,8 @@ class GitHubReader:
         try:
             history = self.get_json(
                 f"/repos/{validate_repo_id(repo_id)}/actions/workflows/{workflow_name}/runs?{query}")
+        except PreparationRateLimit:
+            raise
         except PreparationError as error:
             return {"status": "unavailable", "reason": error.status, "runs": []}
         rows = history.get("workflow_runs")

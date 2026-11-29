@@ -1,0 +1,191 @@
+name: Red Hat Catalog Description
+
+on:
+  push:
+    branches:
+      - '[0-9]+.[0-9]+'
+    paths:
+      - 'Dockerfiles/*/rhel/README.html'
+      - 'Dockerfiles/*/README.md'
+      - 'Dockerfiles/*/rhel/README.md'
+      - '.github/workflows/rhel_registry_description.yml'
+      - '.github/scripts/rhel_description.py'
+      - '.github/scripts/requirements-rhel-description.txt'
+  workflow_dispatch:
+
+concurrency:
+  group: rhel-description-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOCKERFILES_DIRECTORY: "./Dockerfiles"
+  API_URL: "https://catalog.redhat.com/api/containers/v1/projects/certification/id/"
+  MATRIX_FILE: "build.json"
+  PYTHON_REQUIREMENTS_FILE: ".github/scripts/requirements-rhel-description.txt"
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  init:
+    name: Initialize workflow
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    outputs:
+      components: ${{ steps.components.outputs.list }}
+      rhel_projects: ${{ steps.rhel_projects.outputs.list }}
+
+    steps:
+      - name: Block egress traffic
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          disable-sudo: true
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+
+      - name: Checkout repository metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          sparse-checkout: ${{ env.MATRIX_FILE }}
+
+      - name: Check ${{ env.MATRIX_FILE }} file
+        env:
+          MATRIX_FILE: ${{ env.MATRIX_FILE }}
+        run: |
+          set -Eeuo pipefail
+
+          if [[ ! -f "$MATRIX_FILE" ]]; then
+            echo "::error::File $MATRIX_FILE is missing"
+            exit 1
+          fi
+
+      - name: Prepare Red Hat certification projects
+        id: rhel_projects
+        env:
+          MATRIX_FILE: ${{ env.MATRIX_FILE }}
+        run: |
+          set -Eeuo pipefail
+
+          projects="$(jq -c '.platforms.rhel.certificationProjects // {}' "$MATRIX_FILE")"
+
+          echo "::group::Red Hat certification projects"
+          echo "$projects"
+          echo "::endgroup::"
+
+          echo "list=$projects" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Zabbix component list
+        id: components
+        env:
+          MATRIX_FILE: ${{ env.MATRIX_FILE }}
+        run: |
+          set -Eeuo pipefail
+
+          component_list="$(jq -rc '(.components | map_values(select(.platforms | index("rhel"))) | keys)
+            + ["bridge-adapter"] | unique' "$MATRIX_FILE")"
+
+          if [[ -z "$component_list" || "$component_list" == "[]" ]]; then
+            echo "::warning::No RHEL-enabled components found in $MATRIX_FILE"
+          fi
+
+          echo "::group::Zabbix Component List"
+          echo "$component_list"
+          echo "::endgroup::"
+
+          echo "list=$component_list" >> "$GITHUB_OUTPUT"
+
+  update-description:
+    name: Update description (${{ matrix.component }})
+    runs-on: ubuntu-26.04
+    needs: init
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        component: ${{ fromJson(needs.init.outputs.components) }}
+
+    steps:
+      - name: Block egress traffic
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          disable-sudo: true
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            pypi.org:443
+            files.pythonhosted.org:443
+            catalog.redhat.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Check Python requirements file
+        env:
+          PYTHON_REQUIREMENTS_FILE: ${{ env.PYTHON_REQUIREMENTS_FILE }}
+        run: |
+          set -Eeuo pipefail
+
+          if [[ ! -f "$PYTHON_REQUIREMENTS_FILE" ]]; then
+            echo "::error::File $PYTHON_REQUIREMENTS_FILE is missing"
+            exit 1
+          fi
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: ${{ env.PYTHON_REQUIREMENTS_FILE }}
+
+      - name: Install Python packages
+        env:
+          PYTHON_REQUIREMENTS_FILE: ${{ env.PYTHON_REQUIREMENTS_FILE }}
+        run: |
+          set -Eeuo pipefail
+
+          python -m pip install --require-hashes --only-binary=:all: -r "$PYTHON_REQUIREMENTS_FILE"
+
+      - name: Check description source
+        env:
+          DESCRIPTION_FILE: ${{ format('{0}/{1}/rhel/README', env.DOCKERFILES_DIRECTORY, matrix.component) }}
+        run: |
+          set -Eeuo pipefail
+
+          if [[ ! -f "${DESCRIPTION_FILE}.html" && ! -f "${DESCRIPTION_FILE}.md" ]]; then
+            echo "::error::No description file found: ${DESCRIPTION_FILE}.html or ${DESCRIPTION_FILE}.md"
+            exit 1
+          fi
+
+      - name: Update Red Hat project description
+        env:
+          DESCRIPTION_FILE: ${{ format('{0}/{1}/rhel/README', env.DOCKERFILES_DIRECTORY, matrix.component) }}
+          PROJECT_ID: ${{ fromJSON(needs.init.outputs.rhel_projects)[matrix.component] }}
+          PYXIS_API_TOKEN: ${{ secrets.REDHAT_API_TOKEN }}
+          API_URL: ${{ env.API_URL }}
+        run: |
+          set -Eeuo pipefail
+          python ./.github/scripts/rhel_description.py
+
+      - name: Print Red Hat Catalog URL
+        env:
+          PROJECT_ID: ${{ fromJSON(needs.init.outputs.rhel_projects)[matrix.component] }}
+        run: |
+          set -Eeuo pipefail
+
+          [[ -n "$PROJECT_ID" ]] || { echo "::error::Red Hat project ID is missing"; exit 1; }
+
+          echo "::group::URL"
+          echo "https://catalog.redhat.com/software/containers/${PROJECT_ID}"
+          echo "::endgroup::"

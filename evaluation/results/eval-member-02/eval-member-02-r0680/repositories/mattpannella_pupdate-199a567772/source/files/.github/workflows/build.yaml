@@ -1,0 +1,117 @@
+name: Publish
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  release:
+    name: Release
+    strategy:
+      matrix:
+        kind: ['macOS', 'windows', 'linux']
+        include:
+          - kind: macOS
+            os: macos-latest
+            target: osx
+            arm: true
+          - kind: windows
+            os: windows-latest
+            target: win
+            arm: true
+          - kind: linux
+            os: ubuntu-latest
+            target: linux
+            arm: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v1
+
+      - name: Setup dotnet
+        uses: actions/setup-dotnet@v1
+        with:
+          dotnet-version: 10.0.301
+
+      - name: Build
+        shell: bash
+        run: |
+          tag=$(git describe --tags --abbrev=0)
+          release_name="App-$tag-${{ matrix.target }}"
+          trim="False"
+          #if [ "${{ matrix.target }}" == "linux" ]; then
+          #  trim="False"
+          #fi
+
+          # Build everything
+          dotnet publish pupdate.csproj -r ${{ matrix.target }}-x64 --self-contained true -c Release -o "$release_name" --consoleloggerparameters:ErrorsOnly -p:PublishTrimmed=$trim -p:TrimMode=partial
+          if ${{ matrix.arm }}; then
+            if [ "${{ matrix.target }}" == "win" ]; then
+              mv ${release_name}/pupdate.exe ${release_name}/pupdate_x64.exe
+            else
+              mv ${release_name}/pupdate ${release_name}/pupdate_x64
+            fi
+
+            dotnet publish pupdate.csproj -r ${{ matrix.target }}-arm64 --self-contained true -c Release -o "$release_name" --consoleloggerparameters:ErrorsOnly -p:PublishTrimmed=$trim -p:TrimMode=partial
+            if [ "${{ matrix.target }}" == "win" ]; then
+              mv ${release_name}/pupdate.exe ${release_name}/pupdate_arm64.exe
+            else
+              mv ${release_name}/pupdate ${release_name}/pupdate_arm64
+            fi
+
+            if [ "${{ matrix.target }}" == "linux" ]; then
+              dotnet publish pupdate.csproj -r ${{ matrix.target }}-arm --self-contained true -c Release -o "$release_name" --consoleloggerparameters:ErrorsOnly -p:PublishTrimmed=$trim -p:TrimMode=partial
+              mv ${release_name}/pupdate ${release_name}/pupdate_arm32
+            fi
+          fi
+
+          # Pack files
+          if [ "${{ matrix.target }}" == "win" ]; then
+            # Pack to zip for Windows
+            mv "./${release_name}/pupdate_x64.exe" "./${release_name}/pupdate.exe"
+            7z a -tzip "pupdate_win.zip" "./${release_name}/pupdate.exe"
+            7z a -tzip "pupdate_win_arm64.zip" "./${release_name}/pupdate_arm64.exe"
+          elif [ "${{ matrix.target }}" == "osx" ]; then
+            cd $release_name
+            lipo -create -output pupdate pupdate_arm64 pupdate_x64
+            rm pupdate_arm64
+            rm pupdate_x64
+            zip "../pupdate_mac.zip" "pupdate"; cd ..;
+          else
+            cd $release_name
+            mv pupdate_x64 pupdate
+            zip "../pupdate_linux.zip" "pupdate"
+            zip "../pupdate_linux_arm64.zip" "pupdate_arm64"
+            zip "../pupdate_linux_arm32.zip" "pupdate_arm32"
+            cd ..
+
+            # Container-friendly variant
+            # startup does not require a writable $HOME for bundle extraction.
+            for arch in x64 arm64 arm; do
+              portable_dir="${release_name}-portable-${arch}"
+              dotnet publish pupdate.csproj -r linux-${arch} --self-contained true -c Release -o "$portable_dir" --consoleloggerparameters:ErrorsOnly -p:PublishTrimmed=$trim -p:TrimMode=partial -p:IncludeNativeLibrariesForSelfExtract=false
+              case $arch in
+                x64)   zip_name="pupdate_linux_container.zip" ;;
+                arm64) zip_name="pupdate_linux_container_arm64.zip" ;;
+                arm)   zip_name="pupdate_linux_container_arm32.zip" ;;
+              esac
+              cd "$portable_dir"
+              # Drop debug symbols and the bundled JSON data files (those are
+              # fetched from GitHub at runtime; the regular single-file zip
+              # also ships without them).
+              rm -f *.pdb *.json
+              zip -r "../$zip_name" .
+              cd ..
+              rm -r "$portable_dir"
+            done
+          fi
+
+          # Delete output directory
+          rm -r "$release_name"
+
+      - name: Publish
+        uses: softprops/action-gh-release@v1
+        with:
+          files: "pupdate*.zip"
+        env:
+          GITHUB_TOKEN: ${{ secrets.API_TOKEN }}
