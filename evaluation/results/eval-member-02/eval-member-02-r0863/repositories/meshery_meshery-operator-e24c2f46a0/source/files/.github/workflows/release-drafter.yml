@@ -1,0 +1,59 @@
+name: Release Drafter
+permissions: read-all
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    # paths-ignore:
+    #   - '.github/**'
+
+jobs:
+  update_release_draft:
+    permissions:
+      contents: read
+      pull-requests: write
+    if: github.repository == 'meshery/meshery-operator'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Drafting release
+        id: release_drafter
+        uses: release-drafter/release-drafter@34d80673e067bdc0c24568d3af899c216adcfaa9 # v7.7.0
+        with:
+          config-name: release-drafter.yml
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_NOTES_PAT }}
+
+      # This repo publishes immutable releases: assets cannot be added after
+      # publish (the release-event upload in sbom.yml hit exactly this on
+      # v1.0.0). Attach the CRD bundles to the DRAFT on every master push
+      # instead, so a published release is born with current assets.
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Render CRD bundles
+        run: make crds
+      - name: Refresh CRD bundle assets on the draft
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_NOTES_PAT }}
+          RELEASE_ID: ${{ steps.release_drafter.outputs.id }}
+          UPLOAD_URL: ${{ steps.release_drafter.outputs.upload_url }}
+        run: |
+          for name in crds.yaml crds-webhook-conversion.yaml; do
+            # Drop a stale same-name asset from a previous draft refresh.
+            asset_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" \
+              --jq ".[] | select(.name == \"${name}\") | .id" || true)
+            if [ -n "$asset_id" ]; then
+              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
+            fi
+            curl -sSf -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Content-Type: application/x-yaml" \
+              --data-binary "@dist/${name}" \
+              "${UPLOAD_URL%\{*}?name=${name}" >/dev/null
+            echo "attached ${name} to draft release ${RELEASE_ID}"
+          done

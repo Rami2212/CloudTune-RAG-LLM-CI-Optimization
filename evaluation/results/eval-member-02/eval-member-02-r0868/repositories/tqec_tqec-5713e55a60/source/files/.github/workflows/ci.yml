@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pre-commit-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+      - name: Setup Python development environment
+        run: |
+          uv sync --group dev --python "3.13"
+      - name: Run pre-commit hooks
+        run: uv run pre-commit run --all-files
+
+  test-github-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+      # The runner image ships Node; the tests use only its built-in test runner.
+      - name: Test the scripts of the first comment notice and PR quality workflows
+        run: node --test .github/scripts/first-comment-notice.test.js .github/scripts/pr-quality.test.js
+
+  build-and-test-python:
+    runs-on: ubuntu-latest
+    needs: pre-commit-ci
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      # Checkout and install TQEC
+      - uses: actions/checkout@v7
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+      - name: Setup Python development environment
+        run: |
+          uv sync --group all --python ${{ matrix.python-version }}
+      # Type check the code base.
+      - name: Type checking
+        run: uv run ty check
+      # Perform the full tests (including slow ones) when pushing on main.
+      - name: Complete tests
+        if: github.ref == 'refs/heads/main'
+        run: uv run pytest $(git ls-files '*_test.py')
+      # Only perform quick tests when pushing on a PR.
+      - name: Partial tests
+        if: github.ref != 'refs/heads/main'
+        run: uv run pytest $(git ls-files '*_test.py') -m "not slow"
+
+  coverage-python:
+    runs-on: ubuntu-latest
+    needs: pre-commit-ci
+    # Only compute coverage in PRs.
+    if: github.event_name == 'pull_request'
+    steps:
+      # Checkout and install TQEC
+      - uses: actions/checkout@v7
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+      - name: Setup Python development environment
+        run: |
+          uv sync --group test --python "3.13"
+      # Only perform quick tests when pushing on a PR
+      - name: Code health - format
+        uses: astral-sh/ruff-action@v4.1.0
+        with:
+          args: "format --check --diff"
+      - name: Code health - lint
+        run: uv run ruff check --fix
+      - name: Code coverage for partial tests
+        if: github.ref != 'refs/heads/main'
+        run: |
+          uv run pytest --cov=tqec --cov-report=xml:coverage.xml --cov-report term-missing:skip-covered $(git ls-files '*_test.py') -m "not slow"
+      # Print code coverage if in PR
+      - name: Code Coverage Report
+        uses: irongut/CodeCoverageSummary@v1.3.0
+        with:
+          filename: ./coverage.xml
+          badge: true
+          fail_below_min: false
+          format: markdown
+          hide_branch_rate: false
+          hide_complexity: false
+          indicators: true
+          output: both
+          thresholds: "50 75"
+      - name: Add Coverage PR Comment
+        uses: marocchino/sticky-pull-request-comment@v3
+        if: github.event_name == 'pull_request'
+        with:
+          header: code-coverage
+          recreate: true
+          path: code-coverage-results.md
+        continue-on-error: true

@@ -1,0 +1,129 @@
+# Propagates release artifacts downstream on every published release:
+#   1. Renders the CRD bundles (make crds) and best-effort attaches them to
+#      the GitHub release (the canonical asset path is the draft attach in
+#      release-drafter.yml — releases here publish immutable).
+#   2. Syncs the CRDs + chart versions into meshery/meshery's
+#      install/kubernetes/helm charts via hack/sync-downstream.sh, pushed
+#      directly as l5io (same convention as error-ref-publisher.yaml), with
+#      a PR fallback when master is not fast-forwardable.
+#   3. Publishes the operator-versioned chart to oci://ghcr.io/meshery/charts.
+#      (NOT the shared meshery.io/charts index: helm's semver equates its
+#      historical server-stamped versions with operator versions and drops
+#      colliding entries on index merge.)
+name: Sync release artifacts downstream
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release-ver:
+        description: "Existing release tag to (re-)sync, e.g. v1.0.0"
+        required: true
+
+permissions:
+  contents: write # gh release upload
+  packages: write # helm push to ghcr.io/meshery/charts
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve release tag
+        id: ver
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ github.event.inputs.release-ver }}
+        run: |
+          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          if [ -z "$TAG" ]; then echo "::error::no release tag"; exit 1; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the released ref
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ steps.ver.outputs.tag }}
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Render CRD bundles
+        run: make crds
+
+      - name: Attach CRD bundles to the release (best-effort)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # This repo publishes immutable releases, so post-publish uploads 422.
+          # The canonical asset path is release-drafter.yml, which attaches the
+          # bundles to the draft before publish; this step only backfills
+          # releases that are still mutable and must not block the sync below.
+          if ! gh release upload "${{ steps.ver.outputs.tag }}" \
+              dist/crds.yaml dist/crds-webhook-conversion.yaml --clobber; then
+            echo "::warning::could not attach CRD bundles (immutable release). Drafts get assets via release-drafter.yml."
+          fi
+
+      - name: Checkout meshery/meshery
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: meshery/meshery
+          token: ${{ secrets.GH_ACCESS_TOKEN }}
+          path: meshery
+          fetch-depth: 1
+
+      - name: Sync charts and CRDs
+        run: |
+          helm version # preinstalled on ubuntu-24.04 runners; needed for dependency update
+          hack/sync-downstream.sh meshery "${{ steps.ver.outputs.version }}"
+
+      - name: Commit and push (PR fallback)
+        id: push
+        working-directory: meshery
+        env:
+          GH_TOKEN: ${{ secrets.GH_ACCESS_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          git config user.name l5io
+          git config user.email ci@meshery.io
+          git add install/kubernetes/helm
+          if git diff --cached --quiet; then
+            echo "nothing to sync"; echo "pushed=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git commit --signoff \
+            -m "chore(operator): sync CRDs and chart from meshery-operator v${VERSION}"
+          if git push origin master; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            BRANCH="operator-sync/v${VERSION}"
+            git checkout -b "$BRANCH"
+            git push -f origin "$BRANCH"
+            gh pr create --repo meshery/meshery --base master --head "$BRANCH" \
+              --title "Sync operator CRDs + chart from meshery-operator v${VERSION}" \
+              --body "Automated sync from meshery/meshery-operator release v${VERSION} (sync-downstream workflow). The operator-versioned chart was published to oci://ghcr.io/meshery/charts regardless of this PR." \
+              || true
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Operator-versioned charts go to an OCI registry, NOT the shared
+      # meshery.io/charts index: helm's semver treats the index's historical
+      # server-stamped versions (v1.0.1, v1.0.50, ...) and operator versions
+      # (1.0.1, ...) as the same version space, so `helm repo index --merge`
+      # silently drops colliding entries (verified with operator 1.0.1 vs the
+      # historical server v1.0.1). OCI tags have no such collision — and the
+      # server-stamped publish path in meshery/meshery is untouched.
+      - name: Publish operator-versioned chart (OCI)
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          STAGE=$(mktemp -d)
+          helm package meshery/install/kubernetes/helm/meshery-operator \
+            --version "$VERSION" --app-version "$VERSION" -d "$STAGE"
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if helm push "$STAGE/meshery-operator-$VERSION.tgz" oci://ghcr.io/meshery/charts; then
+            echo "published oci://ghcr.io/meshery/charts/meshery-operator:$VERSION"
+          else
+            echo "::warning::OCI chart push failed (org package permissions?). The sync itself succeeded; publish manually with: helm push meshery-operator-$VERSION.tgz oci://ghcr.io/meshery/charts"
+          fi
