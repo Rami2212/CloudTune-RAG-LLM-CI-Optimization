@@ -1,0 +1,165 @@
+name: Release
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+permissions: {}
+jobs:
+  build:
+    name: Image Build
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            9236a389bd48b984df91adc1bc924620.r2.cloudflarestorage.com:443
+            api.github.com:443
+            apk.cgr.dev:443
+            auth.docker.io:443
+            cgr.dev:443
+            codeload.github.com:443
+            docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443
+            fulcio.sigstore.dev:443
+            ghcr.io:443
+            github.com:443
+            nodejs.org:443
+            objects.githubusercontent.com:443
+            pkg-containers.githubusercontent.com:443
+            production.cloudflare.docker.com:443
+            production.cloudfront.docker.com:443
+            raw.githubusercontent.com:443
+            registry-1.docker.io:443
+            registry.npmjs.org:443
+            rekor.sigstore.dev:443
+            release-assets.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+      - name: Checkout the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push image
+        id: push
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Harden Runner can’t block network on free ARM runners,
+          # so we build ARM image by emulation
+          docker run --privileged --rm \
+            tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 \
+            --install arm64
+          # Docker’s own builder can’t rewrite timestamps
+          docker buildx create --use --driver docker-container
+          # `buildx replay` needs Git context and full provenance
+          docker buildx build --target production --metadata-file meta.json \
+            --platform linux/amd64,linux/arm64 \
+            --provenance=mode=max,version=v1 \
+            --sbom=generator=docker/buildkit-syft-scanner:latest@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430 \
+            --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            --build-arg COMMIT="$GITHUB_SHA" \
+            --tag "ghcr.io/hplush/slowreader:$TAG" \
+            --tag ghcr.io/hplush/slowreader:latest \
+            --output type=registry,rewrite-timestamp=true \
+            "https://github.com/$GITHUB_REPOSITORY.git#$GITHUB_SHA"
+          echo "digest=$(jq -r '.["containerimage.digest"]' meta.json)" >> "$GITHUB_OUTPUT"
+      - name: Sign build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/hplush/slowreader
+          subject-digest: ${{ steps.push.outputs.digest }}
+  release:
+    name: GitHub Release
+    needs: build
+    environment: release
+    permissions:
+      actions: read
+      contents: write
+      packages: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            ghcr.io:443
+            github.com:443
+            gitlab.com:443
+            pkg-containers.githubusercontent.com:443
+            uploads.github.com:443
+      - name: Checkout the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            CHANGELOG.md
+            verifier/allowed_signers
+          sparse-checkout-cone-mode: false
+      - name: Check maintainer signature from approval comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ghcr.io/hplush/slowreader@${{ needs.build.outputs.digest }}
+        run: |
+          echo "$IMAGE" > image.txt
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            --jq '[.[] | select(.state == "approved")][0].comment' \
+            | tr -d ' \r\n' | fold -w 70 > signature.txt
+          {
+            echo '-----BEGIN SSH SIGNATURE-----'
+            cat signature.txt
+            echo
+            echo '-----END SSH SIGNATURE-----'
+          } > image.txt.sig
+          ssh-keygen -Y verify -f verifier/allowed_signers -I release \
+            -n slowreader-release -s image.txt.sig < image.txt
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          IMAGE: ghcr.io/hplush/slowreader@${{ needs.build.outputs.digest }}
+        run: |
+          ID=$(docker create "$IMAGE")
+          docker cp "$ID:/var/www/manifest.json" manifest.json
+          docker cp "$ID:/var/www/.well-known/sbom" sbom.cdx.json
+          # GitHub shows release date by itself
+          awk -v version="## $TAG" \
+            '$0 == version { found = 1; next } /^## / { found = 0 } found && !/^_[0-9]{4}-[0-9]{2}-[0-9]{2}.*_$/' \
+            CHANGELOG.md > notes.md
+          # Release page can’t show packages, so we link the image version
+          PACKAGE=$(gh api --paginate \
+            orgs/hplush/packages/container/slowreader/versions \
+            --jq ".[] | select(.name == \"$DIGEST\") | .id")
+          printf '\nImage: [`%s`](https://github.com/%s/pkgs/container/slowreader/%s)\n' \
+            "$IMAGE" "$GITHUB_REPOSITORY" "$PACKAGE" >> notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$TAG" --notes-file notes.md \
+            image.txt image.txt.sig manifest.json sbom.cdx.json
+      - name: Start verifier check
+        env:
+          VERIFIER_TRIGGER: ${{ secrets.VERIFIER_TRIGGER }}
+        run: |
+          # Release script waits for verifier, which runs only every hour
+          curl -fsS -o /dev/null -X POST -F token="$VERIFIER_TRIGGER" -F ref=main \
+            https://gitlab.com/api/v4/projects/hplush%2Fslowreader-verifier/trigger/pipeline

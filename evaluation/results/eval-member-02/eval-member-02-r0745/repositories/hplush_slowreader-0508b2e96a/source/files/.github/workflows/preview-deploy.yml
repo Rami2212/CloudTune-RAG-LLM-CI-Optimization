@@ -1,0 +1,131 @@
+name: Deploy Preview
+on:
+  workflow_run:
+    workflows:
+      - Start Preview Deployment
+    types:
+      - completed
+permissions:
+  contents: read
+  deployments: write
+  id-token: write
+  packages: write
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    concurrency:
+      group: deploy-preview-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.cloud.hplush.dev:443
+            api.github.com:443
+            ghcr.io:443
+            github.com:443
+            nodejs.org:443
+            raw.githubusercontent.com:443
+      - name: Download server from prepare step
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: preview-server
+          repository: ${{ github.repository_owner }}/${{ github.event.repository.name }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.PREVIEW_ARTIFACT_PAT }}
+          path: ./untrusted/
+      - name: Extract PR number
+        id: pr
+        run: |
+          PR_NUMBER=$(cat ./untrusted/preview-id)
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "Invalid preview-id: $PR_NUMBER"
+            exit 1
+          fi
+          echo "number=$PR_NUMBER" >> $GITHUB_OUTPUT
+      - name: Check preview label
+        run: |
+          LABELS=$(gh pr view "$PR_NUMBER" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json labels --jq '.labels[].name')
+          if ! echo "$LABELS" | grep -qx 'deploy-preview'; then
+            echo "PR #$PR_NUMBER does not have 'deploy-preview' label, skipping deploy"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+      - name: Notify about new deployment
+        id: deployment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          REF: ${{ github.event.workflow_run.head_commit.id }}
+        run: |
+          DEPLOY=$(jq -n --arg ref "$REF" \
+            --arg environment "preview-$PR_NUMBER" \
+            '{
+              auto_merge: false,
+              description: "Preview deployment",
+              environment: $environment,
+              ref: $ref,
+              required_contexts: [],
+              transient_environment: true
+            }')
+          ID=$(echo "$DEPLOY" \
+            | gh api "repos/$GITHUB_REPOSITORY/deployments" \
+              --input - --jq '.id')
+          gh api "repos/$GITHUB_REPOSITORY/deployments/$ID/statuses" \
+            -f state=in_progress \
+            -f log_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            > /dev/null
+          echo "id=$ID" >> $GITHUB_OUTPUT
+      - name: Load Docker image
+        run: docker load < ./untrusted/image.tar
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push Docker image
+        run: docker push ghcr.io/hplush/slowreader:preview-$PR_NUMBER
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+      - name: Deploy the preview
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        with:
+          script: |
+            let token = await core.getIDToken('https://api.cloud.hplush.dev')
+            let response = await fetch(
+              `https://api.cloud.hplush.dev/deploy/preview-${process.env.PR_NUMBER}.slowreader.hplush.dev`,
+              { method: 'POST', headers: { authorization: `Bearer ${token}` } }
+            )
+            let answer = await response.text()
+            if (response.ok) core.info(answer)
+            else core.setFailed(`${response.status} ${response.statusText}: ${answer}`)
+      - name: Update deployment status
+        if: always() && steps.deployment.outputs.id
+        env:
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_STATUS: ${{ job.status }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          if [ "$JOB_STATUS" = 'success' ]; then
+            STATE='success'
+          else
+            STATE='failure'
+          fi
+          gh api \
+            "repos/$GITHUB_REPOSITORY/deployments/$DEPLOYMENT_ID/statuses" \
+            -f state="$STATE" \
+            -f environment_url="https://preview-$PR_NUMBER.slowreader.hplush.dev/ui/" \
+            -f log_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            > /dev/null

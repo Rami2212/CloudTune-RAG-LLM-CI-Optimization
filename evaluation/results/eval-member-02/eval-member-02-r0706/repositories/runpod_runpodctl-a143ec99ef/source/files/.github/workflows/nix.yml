@@ -1,0 +1,148 @@
+#
+# .github/workflows/nix.yml — runpodctl
+#
+# The Nix flake on every supported system (nix/design.md §10): hermetic
+# checks, the packaged binary, the OCI images, the static analysis report and
+# fuzzing. Non-blocking by design: no job is a required check, and on pull
+# requests the jobs set continue-on-error, so a contributor who doesn't use nix
+# never has to act on it. On main and the nightly run they report honestly and
+# `report` opens a `nix-red` issue for the owner (.github/CODEOWNERS), closing
+# it on the next green run. Pins and the lint baseline are kept current by
+# nix-maintenance.yml.
+#
+name: nix
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flake:
+    name: flake (${{ matrix.system }})
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: blacksmith-2vcpu-ubuntu-2404
+            system: x86_64-linux
+          - runner: ubuntu-24.04-arm
+            system: aarch64-linux
+          - runner: macos-latest
+            system: aarch64-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: flake check
+        run: nix flake check -L
+
+      - name: build and run the binary
+        run: |
+          nix build .#runpodctl -L
+          ./result/bin/runpodctl --version
+
+      - name: images
+        if: runner.os == 'Linux'
+        run: |
+          for image in oci-runpodctl oci-runpodctl-full; do
+            nix build ".#$image" -L -o "result-$image"
+            ref="$("./result-$image" | docker load | sed -n 's/^Loaded image: //p')"
+            docker run --rm "$ref" --version
+          done
+          nix run .#oci-size-report >> "$GITHUB_STEP_SUMMARY"
+
+      - name: static analysis report
+        run: |
+          nix run .#static-analysis-report-full
+          cat static-analysis-report/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: note that this is non-blocking
+        if: failure() && github.event_name == 'pull_request'
+        run: |
+          echo "nix is non-blocking: nothing to do here, the nix owner tracks failures on main." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-analysis-report-${{ matrix.system }}
+          path: static-analysis-report/
+          if-no-files-found: ignore
+
+  fuzz:
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
+    # 4 vCPU: the fuzz app runs nproc/2 workers for a fixed time budget.
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: fuzz
+        env:
+          BUDGET: ${{ github.event_name == 'schedule' && 'nightly' || 'ci' }}
+        run: nix run .#fuzz -- --budget "$BUDGET"
+
+      - name: upload crashers
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers
+          path: "**/testdata/fuzz/"
+
+  # One rolling issue for the owner: opened (or commented on) when main or the
+  # nightly run is red, closed by the next green run. Never on pull requests.
+  # A cancelled run (cancel-in-progress, a newer push) says nothing either way:
+  # it is skipped, and only a run where every job succeeded closes the issue.
+  # A single job that hits timeout-minutes reports `cancelled` without
+  # cancelling the run, so FAILED counts it as red.
+  report:
+    needs: [flake, fuzz]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      OWNER: daveseddon-runpod
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+      PASSED: ${{ needs.flake.result == 'success' && needs.fuzz.result == 'success' }}
+    steps:
+      - name: open, update or close the nix-red issue
+        run: |
+          open="$(gh issue list --label nix-red --state open --json number --jq '.[0].number // empty')"
+          if [ "$FAILED" = true ]; then
+            msg="nix is red on \`${GITHUB_REF_NAME}\` (${GITHUB_EVENT_NAME}): $RUN_URL"
+            if [ -n "$open" ]; then
+              gh issue comment "$open" --body "$msg"
+            else
+              gh label create nix-red --color B60205 --description "nix.yml is failing on main" 2>/dev/null || true
+              gh issue create --title "nix is red on main" --label nix-red --assignee "$OWNER" \
+                --body "$msg
+
+          non-blocking: this only needs the nix owner. it closes itself on the next green run."
+            fi
+          elif [ "$PASSED" = true ] && [ -n "$open" ]; then
+            gh issue close "$open" --comment "green again: $RUN_URL"
+          fi

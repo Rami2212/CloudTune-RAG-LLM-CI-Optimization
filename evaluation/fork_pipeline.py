@@ -39,11 +39,11 @@ from evaluation.rag_retriever import Retriever, RagDevicePaused
 from evaluation.results_exporter import summarize_cohort
 from evaluation.result_paths import trial_directory
 from evaluation.repository_preparation import (GitHubReader, file_sha256, read_evaluation_rows,
-                                               workflow_doc)
+                                               workflow_doc, PreparationRateLimit)
 from evaluation.run_pipeline import ROOT, load_config, prepare
 
 
-PROTOCOL = "cloudtune-local-fork-abc-v15-bounded-retries-rate-limit-stop"
+PROTOCOL = "cloudtune-local-fork-abc-v16-screening-rate-limit-publish-lock"
 
 
 class StateStore:
@@ -504,10 +504,11 @@ def run_fork_evaluation(config: dict, *, resume_only: bool = False,
     elif state.get("config_sha256") != config_sha:
         raise ValueError("Frozen config changed; use a new evaluation_id")
     elif state.get("protocol") in {
+            "cloudtune-local-fork-abc-v15-bounded-retries-rate-limit-stop",
             "cloudtune-local-fork-abc-v14-stale-arm-branch-recovery",
             "cloudtune-local-fork-abc-v12-queue-timeout-120s",
             "cloudtune-local-fork-abc-v13-run-timeout-10m"}:
-        # v13-v15 add bounded run recovery, stale-ref handling and safe retries.
+        # v13-v16 add bounded recovery, safe retries and explicit rate-limit handling.
         # Keep checkpoints resumable when the frozen experiment config matches.
         state["protocol"] = PROTOCOL
         state["implementation_sha256"] = code_sha
@@ -527,7 +528,16 @@ def run_fork_evaluation(config: dict, *, resume_only: bool = False,
         state["implementation_sha256"] = code_sha
         state["protocol"] = PROTOCOL
         store.save(state)
-    output = _ensure_preparation(config, state, store, token=token)
+    try:
+        output = _ensure_preparation(config, state, store, token=token)
+    except PreparationRateLimit as exc:
+        state["rate_limit"] = {"provider": "github", "http_status": exc.http_status,
+                               "reason": str(exc)}
+        store.save(state)
+        raise
+    else:
+        if state.pop("rate_limit", None):
+            store.save(state)
     version = config.get("ci_cost", {}).get("version")
     if version != "1.0.0":
         raise ValueError("Unexpected ci-cost version")

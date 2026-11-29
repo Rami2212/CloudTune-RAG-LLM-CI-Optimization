@@ -124,7 +124,9 @@ class GitHub:
                 response_body = exc.read(2048).decode("utf-8", errors="replace").lower()
                 remaining = exc.headers.get("X-RateLimit-Remaining", "")
                 throttled = (exc.code == 429 or
-                             (exc.code == 403 and (remaining == "0" or "rate limit" in response_body)))
+                             (exc.code == 403 and (remaining == "0" or
+                              exc.headers.get("Retry-After") is not None or
+                              "rate limit" in response_body or "abuse detection" in response_body)))
                 if throttled:
                     raise GitHubRateLimit(exc.code, path.split("?")[0], rate_limited=True) from None
                 last_error = GitHubError(exc.code, path.split("?")[0])
