@@ -1,0 +1,159 @@
+name: Feelpp PKG CI
+run-name: >-
+  Feelpp PKG CI |
+  ${{ github.event_name == 'workflow_dispatch' && format('requested: {0}', inputs.pkg-targets) || format('resolve packages for {0}', github.head_ref || github.ref_name) }}
+
+on:
+  push:
+    # Keep the lightweight planner active so pkg= directives can opt any
+    # branch into packaging. Only configured default branches build by default.
+    branches: ['*']
+    paths-ignore:
+      - '.github/workflows/doxygen.yml'
+      - '.github/workflows/pkg.yml'
+  pull_request:
+    branches: ['*']
+    paths-ignore:
+      - '.github/workflows/doxygen.yml'
+  workflow_dispatch:
+    inputs:
+      parallel:
+        description: 'Number of parallel jobs'
+        required: false
+        default: "20"
+        type: string
+      skip:
+        description: 'Skip build components'
+        required: false
+        default: ""
+        type: string
+      pkg-targets:
+        description: 'Packaging targets or groups: default, noble, trixie, spack, all, none'
+        required: false
+        default: 'default'
+        type: string
+      pkg-include:
+        description: 'Additional packaging targets or groups to include'
+        required: false
+        default: ''
+        type: string
+      pkg-exclude:
+        description: 'Packaging targets or groups to exclude'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  plan_pkg:
+    name: Plan packaging matrix
+    runs-on: ubuntu-latest
+    outputs:
+      pkg_enabled: ${{ steps.plan.outputs.pkg_enabled }}
+      pkg_targets_json: ${{ steps.plan.outputs.pkg_targets_json }}
+      pkg_matrix_json: ${{ steps.plan.outputs.pkg_matrix_json }}
+      directive_source: ${{ steps.plan.outputs.directive_source }}
+      pkg_targets_display: ${{ steps.resolved.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build workflow_dispatch planner override
+        id: overrides
+        shell: bash
+        env:
+          PKG_TARGETS: ${{ inputs.pkg-targets || '' }}
+          PKG_INCLUDE: ${{ inputs.pkg-include || '' }}
+          PKG_EXCLUDE: ${{ inputs.pkg-exclude || '' }}
+        run: |
+          set -euo pipefail
+          directives=()
+
+          if [ -n "${PKG_TARGETS}" ]; then
+            directives+=("pkg=${PKG_TARGETS}")
+          fi
+          if [ -n "${PKG_INCLUDE}" ]; then
+            directives+=("pkg-include=${PKG_INCLUDE}")
+          fi
+          if [ -n "${PKG_EXCLUDE}" ]; then
+            directives+=("pkg-exclude=${PKG_EXCLUDE}")
+          fi
+
+          {
+            echo "message_override<<EOF"
+            if [ "${#directives[@]}" -gt 0 ]; then
+              printf '%s\n' "${directives[@]}"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Plan package matrix with ci-matrix-planner
+        id: plan
+        uses: feelpp/ci-matrix-planner@v1.13.0
+        with:
+          config-path: .github/plan-ci.json
+          profile: ci
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          message-override: ${{ steps.overrides.outputs.message_override }}
+
+      - name: Debug planner output
+        run: |
+          echo "pkg_enabled: ${{ steps.plan.outputs.pkg_enabled }}"
+          echo "pkg_targets_json: ${{ steps.plan.outputs.pkg_targets_json }}"
+          echo "pkg_matrix_json: ${{ steps.plan.outputs.pkg_matrix_json }}"
+          echo "directive_source: ${{ steps.plan.outputs.directive_source }}"
+          echo "raw_message: ${{ steps.plan.outputs.raw_message }}"
+
+      - name: Report resolved package targets
+        id: resolved
+        shell: bash
+        env:
+          PKG_ENABLED: ${{ steps.plan.outputs.pkg_enabled }}
+          PKG_TARGETS_JSON: ${{ steps.plan.outputs.pkg_targets_json }}
+        run: |
+          set -euo pipefail
+          targets="none"
+          if [ "${PKG_ENABLED}" = "true" ]; then
+            targets="$(jq -r 'map(split(":")[-1]) | if length == 0 then "none" else join(", ") end' <<< "${PKG_TARGETS_JSON}")"
+          fi
+          echo "targets=${targets}" >> "${GITHUB_OUTPUT}"
+          echo "### Packages: \`${targets}\`" >> "${GITHUB_STEP_SUMMARY}"
+          echo "::notice title=Packaging targets::${targets}"
+
+  version:
+    name: "Packages: ${{ needs.plan_pkg.outputs.pkg_targets_display || 'none' }} | Resolve version"
+    if: |
+      needs.plan_pkg.outputs.pkg_enabled == 'true' &&
+      (
+        github.event_name != 'pull_request' ||
+        github.event.pull_request.head.repo.full_name == github.repository
+      )
+    needs: plan_pkg
+    uses: ./.github/workflows/version.yml
+    with:
+      continue-on-error: "false"
+    secrets: inherit
+
+  build:
+    if: |
+      needs.plan_pkg.outputs.pkg_enabled == 'true' &&
+      (
+        github.event_name != 'pull_request' ||
+        github.event.pull_request.head.repo.full_name == github.repository
+      )
+    needs: [plan_pkg, version]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan_pkg.outputs.pkg_matrix_json) }}
+    uses: ./.github/workflows/pkg-dist.yml
+    with:
+      dist: "${{ matrix.dist }}"
+      flavor: "${{ matrix.flavor }}"
+      parallel: "${{ inputs.parallel || '20' }}"
+      skip: "${{ inputs.skip || '' }}"
+      docker: "${{ matrix.docker }}"
+      apptainer: "${{ matrix.apptainer }}"
+      continue-on-error: "${{ matrix.continue-on-error }}"
+      version: "${{ matrix.version }}"
+      feelpp-version: "${{ needs.version.outputs.version }}"
+      feelpp-main-version: "${{ needs.version.outputs.main_version }}"
+      feelpp-extra-version: "${{ needs.version.outputs.extra_version }}"
+    secrets: inherit

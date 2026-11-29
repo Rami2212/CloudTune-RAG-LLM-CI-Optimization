@@ -1,0 +1,121 @@
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: '0 2 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ACTIONS_STEP_DEBUG: true
+  ACTIONS_RUNNER_DEBUG: true
+
+jobs:
+  unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ["ubuntu-latest"]
+        ruby:
+          - "3.1" # Test versions from Debian 12
+          - "3.2" # Test versions from Amazon Linux 2023 and Ubuntu 24.04
+          - "3.3" # Test versions from RHEL8 & Ubuntu 26.04
+          - "3.4"
+          - "4.0" # Test versions from RHEL9 & RHEL10
+    runs-on: ${{ matrix.os }}
+    name: Unit tests
+
+    steps:
+      - name: Checkout ${{ github.sha	}}
+        uses: actions/checkout@v6
+
+      - name: Setup Ruby ${{ matrix.ruby }}
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler: 2.5.23
+          rubygems: 'latest'
+
+      - name: Cache dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/vendor/bundle
+          key: ${{ runner.os }}-${{ matrix.ruby }}-unit-gems-${{ hashFiles('apps/*/Gemfile.lock', 'Gemfile.lock') }}-1
+
+      - name: Setup os dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rclone libsqlite3-dev
+
+      - name: Setup Bundler
+        run: |
+          bundle config path ~/vendor/bundle
+          bundle config set without 'e2e'
+          bundle install
+          gem install rake
+
+      - name: Run unit tests
+        run: bundle exec rake test:unit
+
+      - name: Run ShellCheck
+        run: bundle exec rake test:shellcheck
+
+      - name: Check file encodings
+        run: bundle exec rake test:unix
+
+      - name: Run Zeitwerk check
+        run: |
+          cd apps/dashboard
+          bundle install
+          bundle exec rake zeitwerk:check
+
+      - name: Run lint tests
+        run: bundle exec rake lint || true
+
+      - name: Run System Dashboard tests
+        run: cd apps/dashboard; bin/rake test:system
+
+      - name: Upload system test failures.
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: system-test-failures-${{ matrix.ruby }}
+          path: |
+            apps/dashboard/tmp/screenshots/*.png
+            apps/dashboard/log/test.log
+
+  k8s-tests:
+    runs-on: ubuntu-latest
+    name: Kubernetes tests
+    steps:
+      - name: Checkout ${{ github.sha	}}
+        uses: actions/checkout@v6
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          version: v0.31.0
+          cluster_name: kind
+          node_image: kindest/node:v1.32.11@sha256:5fc52d52a7b9574015299724bd68f183702956aa4a2116ae75a63cb574b35af8
+      - name: Apply ondemand RBAC
+        run: kubectl apply -f hooks/k8s-bootstrap/ondemand.yaml
+      - name: Get ondemand token
+        id: token
+        run: |
+           TOKEN=$(kubectl create token ondemand --namespace=ondemand)
+           echo "ondemand=${TOKEN}" >> $GITHUB_OUTPUT
+      - name: Setup kubectl
+        run: |
+          kubectl config set-credentials ondemand --token="${{ steps.token.outputs.ondemand }}"
+          kubectl config set-context kind-kind --user=ondemand
+          kubectl config use-context kind-kind
+          kubectl cluster-info
+      - name: Test k8s-bootstrap
+        run: /bin/bash hooks/k8s-bootstrap/k8s-bootstrap-ondemand.sh test hooks/hook.env.example

@@ -21,6 +21,7 @@ from evaluation.optimizers.original import original_candidate
 from evaluation.repository_preparation import (
     GitHubReader,
     PreparationError,
+    PreparationRateLimit,
     excluded_repo_ids,
     file_sha256,
     prepare_repository,
@@ -92,6 +93,10 @@ def prepare(config: dict, *, reader: GitHubReader | None = None, project_root: P
                 folder = Path(result["manifest_path"]).parent
                 candidate = original_candidate(folder)
                 write_json_immutable(folder / "candidates" / "A" / "candidate.json", candidate)
+        except PreparationRateLimit:
+            # A throttled shared GitHub account is batch-wide, not a repository
+            # eligibility outcome. Let the controller stop and resume later.
+            raise
         except PreparationError as error:
             result = {"repo_id": repo_id, "status": error.status, "reason": str(error),
                       "workflow_path": "", "source_commit_sha": "", "manifest_path": ""}

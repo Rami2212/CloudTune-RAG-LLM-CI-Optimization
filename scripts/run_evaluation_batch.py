@@ -14,6 +14,8 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -74,20 +76,38 @@ def _read_json(path: Path) -> dict:
 
 def _atomic_json(path: Path, document: dict) -> None:
     """Publish derived summaries atomically; never write a controller checkpoint."""
+    _atomic_write(path, (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+def _atomic_write(path: Path, contents: bytes) -> None:
+    """Replace published output with unique-temp handling and Windows lock retry."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(contents)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.2 * (2 ** attempt))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _atomic_csv(path: Path, rows: list[dict]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=EXPORT_COLUMNS, lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(rows)
-    os.replace(temporary, path)
+    import io
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=EXPORT_COLUMNS, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    _atomic_write(path, buffer.getvalue().encode("utf-8"))
 
 
 def default_batch_id(member: int) -> str:
@@ -137,6 +157,9 @@ def _record(batch_id: str, position: int, repo_id: str) -> tuple[dict, dict, dic
     report = _read_json(trial / "fork_report.json")
     repo_state = state.get("repositories", {}).get(repo_id, {})
     repo_report = report.get("repositories", {}).get(repo_id, {})
+    if state.get("rate_limit"):
+        repo_report = {"status": "RATE_LIMITED",
+                       "failure_reason": state["rate_limit"].get("reason")}
     return state, repo_state, repo_report
 
 
