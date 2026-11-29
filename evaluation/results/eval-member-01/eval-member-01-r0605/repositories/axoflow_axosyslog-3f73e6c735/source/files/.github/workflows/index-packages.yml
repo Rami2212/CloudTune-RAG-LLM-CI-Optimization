@@ -1,0 +1,104 @@
+name: Index packages in R2/incoming
+
+
+on:
+  workflow_call:
+    inputs:
+      pkg-type:
+        required: true
+        type: string  # stable / nightly
+      run-id:
+        required: false
+        type: string
+    secrets:
+      config-base64:
+        required: true
+      gpg-key-base64:
+        required: true
+      gpg-key-passphrase:
+        required: true
+
+
+defaults:
+  run:
+    working-directory: packaging/package-indexer
+
+
+permissions:
+  contents: read
+
+jobs:
+  index-packages:
+    name: ${{ inputs.pkg-type }}
+    permissions:
+      contents: read
+
+    runs-on: ubuntu-latest
+
+    env:
+      DOCKER_IMAGE: package-indexer
+      DOCKER_CONTAINER_NAME: package_indexer_container
+      VERBOSE_LOG_PATH: index-packages-verbose.log
+      GPG_KEY_PATH: axosyslog_signing_key.sub.priv.asc
+
+    if: github.repository_owner == 'axoflow'
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Prepare environment
+        env:
+          CUSTOM_RUN_ID: ${{ inputs.run-id }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          GPG_KEY_BASE64: ${{ secrets.gpg-key-base64 }}
+        run: |
+          . "${GITHUB_WORKSPACE}/.github/workflows/gh-tools.sh"
+
+          if [[ -n "${CUSTOM_RUN_ID}" ]]; then
+            RUN_ID="${CUSTOM_RUN_ID}"
+          else
+            RUN_ID="${CURRENT_RUN_ID}"
+          fi
+          gh_export RUN_ID
+
+          echo "${GPG_KEY_BASE64}" | base64 --decode > "${GPG_KEY_PATH}"
+
+      - name: Build docker image
+        run: |
+          docker build -t "${DOCKER_IMAGE}" .
+
+      - name: Start docker container
+        run: |
+          docker run -v "${PWD}:${PWD}" -w "${PWD}" --detach --name "${DOCKER_CONTAINER_NAME}" -t "${DOCKER_IMAGE}"
+
+      - name: Index packages
+        env:
+          GPG_PASSPHRASE: ${{ secrets.gpg-key-passphrase }}
+          PKG_TYPE: ${{ inputs.pkg-type }}
+          CONFIG_BASE64: ${{ secrets.config-base64 }}
+        run: |
+          echo "${GPG_PASSPHRASE}" | \
+          docker exec \
+            --interactive \
+            ${DOCKER_CONTAINER_NAME} \
+            ./index-packages.py \
+              --suite "${PKG_TYPE}" \
+              --config-content "$(echo "${CONFIG_BASE64}" | base64 --decode)" \
+              --run-id "${RUN_ID}" \
+              --gpg-key-passphrase-from-stdin \
+              --log-file "${VERBOSE_LOG_PATH}"
+
+      - name: Cleanup
+        if: always()
+        run:
+          rm -f "${GPG_KEY_PATH}"
+
+      - name: "Artifact: verbose run log"
+        uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: ${{ env.VERBOSE_LOG_PATH }}
+          path: packaging/package-indexer/${{ env.VERBOSE_LOG_PATH }}

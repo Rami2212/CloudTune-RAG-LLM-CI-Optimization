@@ -1,0 +1,96 @@
+# Please note that the axosyslog git repository is not available in this workflow.
+# It means that certain convenience/helper functions are not available (e.g. gh_output).
+# This is intentional as axosyslog will be acquired from the APT repository.
+
+name: Run smoke tests on APT packages
+on:
+  workflow_call:
+    inputs:
+      pkg-type:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  test-apt-packages:
+    name: ${{ matrix.distro }}
+    permissions: {}
+    strategy:
+      matrix:
+        distro:
+          - "debian:bookworm"
+          - "debian:testing"
+          - "debian:sid"
+          - "debian:trixie"
+          - "ubuntu:focal"
+          - "ubuntu:jammy"
+          - "ubuntu:noble"
+          - "ubuntu:plucky"
+          - "ubuntu:questing"
+          - "ubuntu:resolute"
+        upgrade-from:
+          - "debian-official"
+          - "axosyslog-last"
+      fail-fast: false
+    runs-on: ubuntu-latest
+    container: ${{ matrix.distro }}
+    steps:
+      - name: Install prerequisites for adding 3rd party repository
+        run: |
+          apt-get update -qq
+          apt-get install --yes wget gnupg2 ca-certificates apt-transport-https
+
+      - name: Install the Debian official syslog-ng OSE package
+        if: matrix.upgrade-from == 'debian-official'
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install --yes syslog-ng
+
+      - name: Add OSE repository
+        env:
+          PKG_TYPE: ${{ inputs.pkg-type }}
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          wget -qO - https://pkg.axoflow.io/axoflow-code-signing-pub.asc | gpg --dearmor > /usr/share/keyrings/axoflow-code-signing-pub.gpg
+          echo "deb [signed-by=/usr/share/keyrings/axoflow-code-signing-pub.gpg] https://pkg.axoflow.io/apt ${PKG_TYPE} $(echo "${DISTRO}" | sed 's/:/-/g')" | tee --append /etc/apt/sources.list.d/axosyslog.list
+          apt-get update -qq
+
+      - name: Install the last but one AxoSyslog package
+        if: matrix.upgrade-from == 'axosyslog-last'
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install --yes axosyslog=$(apt-cache madison axosyslog | sed -n 2p | awk -F"|" '{print $2}' | sed 's/ //g')
+
+      - name: Upgrade to the latest AxoSyslog package
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install --yes axosyslog
+
+      - name: Get syslog-ng revision
+        run: |
+          syslog-ng -V
+          echo "REVISION=$(syslog-ng -V | grep Revision | cut -d" " -f2)" >> $GITHUB_OUTPUT
+        id: syslog_ng_revision
+
+      - name: Check revision
+        env:
+          PKG_TYPE: ${{ inputs.pkg-type }}
+          REVISION: ${{ steps.syslog_ng_revision.outputs.REVISION }}
+        run: |
+          if [ "${PKG_TYPE}" = "nightly" ]; then
+            echo "${REVISION}" | egrep '^[0-9]{1}\.[0-9]{1,2}\.[0-9]{1,2}[a-zA-Z0-9.]*-snapshot\+[0-9]{8}T[0-9]{6}$'
+          elif [ "${PKG_TYPE}" = "stable" ]; then
+            echo "${REVISION}" | egrep '^[0-9]{1}\.[0-9]{1,2}\.[0-9]{1,2}-[0-9]{1,2}$'
+          fi
+
+      - name: Check if installed package version matches with install revision
+        env:
+          REVISION: ${{ steps.syslog_ng_revision.outputs.REVISION }}
+        run: |
+          echo "Installed revision value: ${REVISION}"
+          dpkg-query --show axosyslog\*
+          dpkg-query -f='${db:Status-Status}\t${package}\t${version}\t\n' --show axosyslog\* | grep ^installed | while read installed_axosyslog_package ; do echo $installed_axosyslog_package | grep ${REVISION} ; done
+
+      - name: Check if syslog-ng can start with default config
+        run: |
+          nohup syslog-ng -Fe &
+          sleep 5
+          syslog-ng-ctl stop
