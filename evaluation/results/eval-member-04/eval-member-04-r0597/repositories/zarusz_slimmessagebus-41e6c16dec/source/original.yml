@@ -1,0 +1,714 @@
+name: build
+
+on:
+  push:
+    branches: ["master", "release/*"]
+  pull_request:
+    branches: ["master", "release/*", "feature/*", "devops/*"]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Optional PR number for cloud tests; leave empty to test the selected trusted branch"
+        type: string
+        default: ""
+      reviewed_sha:
+        description: "Full reviewed PR head SHA (required with pr_number)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# Cancel any in-progress run for the same branch when a new push arrives
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  SOLUTION_NAME: SlimMessageBus.sln
+  SOLUTION_CONFIGURATION: Release
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  # No checkout: resolve a manual PR to an immutable, explicitly reviewed commit.
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      repository: ${{ steps.source.outputs.repository }}
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Resolve source
+        id: source
+        uses: actions/github-script@v8
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        with:
+          script: |
+            let repository = context.payload.repository.full_name;
+            // Ordinary PR validation uses GitHub's merge commit against the target branch.
+            let sha = context.sha;
+            if (context.eventName === 'workflow_dispatch') {
+              if (context.ref !== 'refs/heads/master' && !context.ref.startsWith('refs/heads/release/')) {
+                throw new Error('Dispatch cloud tests from master or a protected release branch.');
+              }
+              const number = process.env.PR_NUMBER;
+              const reviewedSha = process.env.REVIEWED_SHA;
+              if (number) {
+                if (!/^[1-9][0-9]*$/.test(number) || !/^[0-9a-f]{40}$/.test(reviewedSha)) {
+                  throw new Error('Provide a PR number and its full reviewed head SHA.');
+                }
+                const { data: pr } = await github.rest.pulls.get({
+                  ...context.repo, pull_number: Number(number)
+                });
+                if (pr.state !== 'open' || pr.head.sha !== reviewedSha || !pr.head.repo ||
+                    pr.base.repo.full_name !== repository ||
+                    (pr.base.ref !== 'master' && !pr.base.ref.startsWith('release/'))) {
+                  throw new Error('PR must be open, target master/release, and still have the reviewed head SHA.');
+                }
+                const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+                  ...context.repo, basehead: `${context.sha}...${reviewedSha}`
+                });
+                if (comparison.merge_base_commit.sha !== context.sha) {
+                  throw new Error('Update the PR with the selected trusted branch before manual cloud validation, then review its new SHA.');
+                }
+                repository = pr.head.repo.full_name;
+                sha = reviewedSha;
+              } else if (reviewedSha) {
+                throw new Error('reviewed_sha requires pr_number.');
+              }
+            }
+            core.setOutput('repository', repository);
+            core.setOutput('sha', sha);
+            await core.summary.addHeading('Source selected for validation')
+              .addCodeBlock(`${repository}@${sha}`).write();
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Build and unit-test (SonarCloud analysis runs separately in the sonar job)
+  # ──────────────────────────────────────────────────────────────────────────
+  build:
+    needs: source
+    timeout-minutes: 40
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          repository: ${{ needs.source.outputs.repository }}
+          ref: ${{ needs.source.outputs.sha }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+          cache: false
+
+      - name: Test CI policy
+        shell: pwsh
+        run: ./build/tests/Test-CiWorkflow.ps1
+
+      - name: Restore dependencies
+        run: dotnet restore $SOLUTION_NAME
+        working-directory: ./src
+
+      - name: Build
+        run: |
+          dotnet build $SOLUTION_NAME \
+            --configuration $SOLUTION_CONFIGURATION \
+            --no-restore
+        working-directory: ./src
+
+      - name: Setup Trivy
+        uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
+        with:
+          version: v0.70.0
+          cache: true
+
+      # Scan after building so .NET *.deps.json files include transitive dependencies.
+      # Evaluate critical findings after publishing both reports.
+      - name: Trivy scan
+        id: trivy
+        shell: bash
+        run: |
+          trivy fs . \
+            --scanners vuln,misconfig \
+            --format json \
+            --output "$RUNNER_TEMP/trivy-results.json" \
+            --exit-code 0 \
+            --timeout 10m
+
+      - name: Publish Trivy run summary
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.trivy.outcome) }}
+        shell: bash
+        env:
+          TRIVY_SCAN_OUTCOME: ${{ steps.trivy.outcome }}
+        run: |
+          {
+            printf '## Trivy security scan\n\n'
+            if [[ "$TRIVY_SCAN_OUTCOME" == failure ]]; then
+              printf 'Scan failed. See the **Trivy scan** step logs for details.\n'
+              exit 0
+            fi
+
+            table="$RUNNER_TEMP/trivy-table.txt"
+            trivy convert --format table --scanners vuln,misconfig "$RUNNER_TEMP/trivy-results.json" \
+              | sed 's/^/    /' > "$table"
+            # Leave space below GitHub's 1 MiB step summary limit.
+            if (( $(wc -c < "$table") > 1000000 )); then
+              head -c 1000000 "$table" | sed '$d'
+              printf '\n\nThe table was truncated to fit the run summary.\n'
+            else
+              cat "$table"
+            fi
+            printf '\n\nSee the **trivy-report** artifact for the full HTML report.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Render Trivy HTML report
+        id: trivy-html
+        if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+        shell: bash
+        run: |
+          trivy convert --format template \
+            --template "@$HOME/.local/bin/trivy-bin/contrib/html.tpl" \
+            --output "$RUNNER_TEMP/trivy-report.html" \
+            "$RUNNER_TEMP/trivy-results.json"
+
+      - name: Upload Trivy HTML report
+        if: ${{ !cancelled() && steps.trivy-html.outcome == 'success' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: trivy-report
+          path: ${{ runner.temp }}/trivy-report.html
+          if-no-files-found: error
+
+      - name: Fail build on critical Trivy findings
+        shell: bash
+        run: |
+          trivy convert --format table --table-mode detailed \
+            --severity CRITICAL --exit-code 1 "$RUNNER_TEMP/trivy-results.json"
+
+      - name: Unit Tests
+        id: tests
+        run: |
+          dotnet test $SOLUTION_NAME \
+            --configuration $SOLUTION_CONFIGURATION \
+            --no-build \
+            --verbosity normal \
+            --logger "trx;LogFilePrefix=Unit" \
+            --collect:"XPlat Code Coverage" \
+            --settings ../build/coverage.runsettings \
+            --filter "Category!=Integration"
+        working-directory: ./src
+
+      - name: Collect unit test coverage
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        run: |
+          mkdir -p ./coverage
+          find ./src -name "coverage.opencover.xml" | while read file; do
+            dir=$(basename $(dirname $(dirname "$file")))
+            guid=$(basename $(dirname "$file"))
+            cp "$file" "./coverage/${dir}_${guid}.opencover.xml"
+          done
+
+      - name: Upload unit test coverage
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: coverage-unit
+          path: ./coverage
+
+      - name: Collect unit test results
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        run: |
+          mkdir -p ./test-results
+          find ./src -name "*.trx" | while read file; do
+            grandparent_dir=$(basename $(dirname $(dirname "$file")))
+            filename=$(basename "$file")
+            cp "$file" "./test-results/${grandparent_dir}_${filename}"
+          done
+
+      - name: Upload Unit Test Results
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-unit
+          path: ./test-results
+
+      - name: Copy NuGet packages
+        shell: bash
+        run: |
+          mkdir ./dist
+          find -name "*.nupkg" -exec cp {} ./dist \;
+          find -name "*.snupkg" -exec cp {} ./dist \;
+          find ./dist
+
+      - name: Archive NuGet packages
+        uses: actions/upload-artifact@v6
+        with:
+          name: nuget-packages
+          path: "./dist"
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Local integration tests – no repository or environment secrets
+  # ──────────────────────────────────────────────────────────────────────────
+  integration-tests:
+    name: ${{ matrix.name }}
+    needs: [source, build]
+    timeout-minutes: 45
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false   # don't cancel sibling legs when one fails
+      matrix:
+        include:
+          # In-process transports (no external infrastructure required)
+          - transport: Memory
+            name: Memory
+            filter: "Category=Integration&Transport=Memory"
+            docker_services: ""
+
+          # Local broker transports (started via docker compose)
+          - transport: Kafka
+            name: Kafka
+            filter: "Category=Integration&Transport=Kafka"
+            docker_services: "zookeeper kafka kafka-init"
+
+          - transport: RabbitMQ
+            name: RabbitMQ
+            filter: "Category=Integration&Transport=RabbitMQ"
+            docker_services: "rabbitmq"
+
+          - transport: Redis
+            name: Redis
+            filter: "Category=Integration&Transport=Redis"
+            docker_services: "redis"
+
+          - transport: MQTT
+            name: MQTT
+            filter: "Category=Integration&Transport=MQTT"
+            docker_services: "mqtt"
+
+          # NATS connects to localhost:4222 via the nats_endpoint env var
+          - transport: NATS
+            name: NATS
+            filter: "Category=Integration&Transport=NATS"
+            docker_services: "nats"
+
+          # SQL transports use TestContainers directly
+          - transport: Sql
+            name: SQL Server
+            filter: "Category=Integration&Transport=Sql"
+            test_path: "Tests/SlimMessageBus.Host.Sql.Test"
+            docker_services: ""
+
+          - transport: PostgreSql
+            name: PostgreSQL
+            filter: "Category=Integration&Transport=PostgreSql"
+            test_path: "Tests/SlimMessageBus.Host.PostgreSql.Test"
+            docker_services: ""
+
+          - transport: GooglePubSub
+            name: Google Pub/Sub
+            filter: "Category=Integration&Transport=GooglePubSub"
+            test_path: "Tests/SlimMessageBus.Host.GooglePubSub.Test"
+            docker_services: ""
+
+          # Method-level traits separate local outbox cases from Azure cases.
+          - transport: Outbox.SqlDbContext.Tests
+            name: "Outbox (SqlDbContext Tests)"
+            filter: "Category=Integration&Transport=Outbox.Kafka"
+            test_path: "Tests/SlimMessageBus.Host.Outbox.Sql.DbContext.Test"
+            docker_services: "sqldb zookeeper kafka kafka-init"
+
+          - transport: Outbox.SqlDbContext.Benchmarks
+            name: "Outbox (SqlDbContext Benchmarks)"
+            filter: "Category=Integration&Transport=Outbox.RabbitMQ"
+            test_path: "Tests/SlimMessageBus.Host.Outbox.Sql.DbContext.Test"
+            docker_services: "sqldb rabbitmq"
+
+          - transport: Outbox.PostgreSqlDbContext
+            name: "Outbox (PostgreSqlDbContext)"
+            filter: "Category=Integration&(Transport=Outbox.Kafka|Transport=Outbox.RabbitMQ)"
+            test_path: "Tests/SlimMessageBus.Host.Outbox.PostgreSql.DbContext.Test"
+            docker_services: ""
+
+          # 3. Repository-layer tests – Sql.Test + PostgreSql.Test + MongoDb.Test, all via TestContainers
+          - transport: Outbox.Repositories
+            name: "Outbox (Repositories)"
+            filter: "Category=Integration&Transport=Outbox.Sql"
+            test_path: ""
+            docker_services: ""
+
+          # 4. MongoDb outbox repository tests – via TestContainers
+          # MongoDB 8.0 cannot start on kernels 6.19+; Ubuntu 22.04 uses kernel 6.8.
+          - transport: Outbox.MongoDb
+            runner: ubuntu-22.04
+            name: "Outbox (MongoDb)"
+            filter: "Category=Integration&Transport=Outbox.MongoDb"
+            test_path: "Tests/SlimMessageBus.Host.Outbox.MongoDb.Test"
+            docker_services: ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          repository: ${{ needs.source.outputs.repository }}
+          ref: ${{ needs.source.outputs.sha }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+          cache: false
+
+      - name: Restore dependencies
+        run: dotnet restore $SOLUTION_NAME
+        working-directory: ./src
+
+      - name: Build
+        run: |
+          dotnet build $SOLUTION_NAME \
+            --configuration $SOLUTION_CONFIGURATION \
+            --no-restore
+        working-directory: ./src
+
+      - name: Start infrastructure services
+        if: matrix.docker_services != ''
+        run: |
+          docker compose -f src/Infrastructure/docker-compose.yml up --wait --force-recreate -V ${{ matrix.docker_services }}
+
+      - name: Integration Tests
+        id: tests
+        run: |
+          TEST_TARGET="${{ matrix.test_path }}"
+          [ -z "$TEST_TARGET" ] && TEST_TARGET="$SOLUTION_NAME"
+          dotnet test "$TEST_TARGET" \
+            --configuration $SOLUTION_CONFIGURATION \
+            --no-build \
+            --verbosity normal \
+            --logger "trx;LogFilePrefix=Integration_${{ matrix.transport }}" \
+            --collect:"XPlat Code Coverage" \
+            --settings ../build/coverage.runsettings \
+            --filter "${{ matrix.filter }}"
+        working-directory: ./src
+        env:
+          # Local TestContainers / docker compose values
+          kafka_brokers: localhost:9092
+          kafka_username: user
+          kafka_password: password
+          kafka_secure: false
+
+          mqtt_server: localhost
+          mqtt_port: 1883
+          mqtt_username: "(empty)"
+          mqtt_password: "(empty)"
+          mqtt_secure: false
+
+          rabbitmq_connectionstring: amqp://localhost
+          redis_connectionstring: localhost:6379
+
+          sqlserver_connectionstring: "Server=localhost;Initial Catalog=SlimMessageBus_Outbox;User ID=sa;Password=SuperSecretP@55word;TrustServerCertificate=true;MultipleActiveResultSets=true;"
+
+          nats_endpoint: "nats://localhost:4222"
+
+      - name: Collect integration test results
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        run: |
+          mkdir -p ./test-results
+          find ./src -name "*.trx" | while read file; do
+            grandparent_dir=$(basename $(dirname $(dirname "$file")))
+            filename=$(basename "$file")
+            cp "$file" "./test-results/${grandparent_dir}_${filename}"
+          done
+
+      - name: Upload Test Results
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-${{ matrix.transport }}
+          path: ./test-results
+
+      - name: Collect integration test coverage
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        run: |
+          mkdir -p ./coverage
+          find ./src -name "coverage.opencover.xml" | while read file; do
+            dir=$(basename $(dirname $(dirname "$file")))
+            guid=$(basename $(dirname "$file"))
+            cp "$file" "./coverage/${dir}_${guid}.opencover.xml"
+          done
+
+      - name: Upload integration test coverage
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: coverage-${{ matrix.transport }}
+          path: ./coverage
+  cloud-tests:
+    name: Cloud / ${{ matrix.name }}
+    needs: [source, build]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+    # Manual approval happens before checkout, restore, or execution of PR code.
+    if: >-
+      github.repository == 'zarusz/SlimMessageBus' &&
+      ((github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/release/'))) ||
+       github.event_name == 'workflow_dispatch')
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'integration-tests' || '' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false   # don't cancel sibling legs when one fails
+      matrix:
+        include:
+          - transport: AmazonSQS
+            name: AmazonSQS
+            filter: "Category=Integration&Transport=AmazonSQS"
+            aws: true
+          - transport: AzureServiceBus
+            name: AzureServiceBus
+            filter: "Category=Integration&Transport=AzureServiceBus"
+            servicebus: true
+          - transport: AzureEventHub
+            name: AzureEventHub
+            filter: "Category=Integration&Transport=AzureEventHub"
+            eventhub: true
+          - transport: Outbox.SqlDbContext
+            name: "Outbox (SqlDbContext / Azure)"
+            filter: "Category=Integration&Transport=Outbox.AzureSB"
+            test_path: "Tests/SlimMessageBus.Host.Outbox.Sql.DbContext.Test"
+            docker_services: "sqldb"
+            servicebus: true
+          - transport: Outbox.PostgreSqlDbContext
+            name: "Outbox (PostgreSqlDbContext / Azure)"
+            filter: "Category=Integration&Transport=Outbox.AzureSB"
+            test_path: "Tests/SlimMessageBus.Host.Outbox.PostgreSql.DbContext.Test"
+            servicebus: true
+
+    steps:
+      - name: Recheck reviewed PR after approval
+        if: github.event_name == 'workflow_dispatch' && inputs.pr_number != ''
+        uses: actions/github-script@v8
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          REVIEWED_SHA: ${{ needs.source.outputs.sha }}
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: Number(process.env.PR_NUMBER)
+            });
+            if (pr.state !== 'open' || pr.head.sha !== process.env.REVIEWED_SHA) {
+              throw new Error('PR changed while awaiting approval. Review and dispatch the new head SHA.');
+            }
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          repository: ${{ needs.source.outputs.repository }}
+          ref: ${{ needs.source.outputs.sha }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+          cache: false
+
+      - name: Restore dependencies
+        run: dotnet restore $SOLUTION_NAME
+        working-directory: ./src
+
+      - name: Build
+        run: |
+          dotnet build $SOLUTION_NAME \
+            --configuration $SOLUTION_CONFIGURATION \
+            --no-restore
+        working-directory: ./src
+
+      - name: Start infrastructure services
+        if: matrix.docker_services
+        run: |
+          docker compose -f src/Infrastructure/docker-compose.yml up --wait --force-recreate -V ${{ matrix.docker_services }}
+
+      - name: Integration Tests
+        id: tests
+        run: |
+          TEST_TARGET="${{ matrix.test_path }}"
+          [ -z "$TEST_TARGET" ] && TEST_TARGET="$SOLUTION_NAME"
+          dotnet test "$TEST_TARGET" \
+            --configuration $SOLUTION_CONFIGURATION \
+            --no-build \
+            --verbosity normal \
+            --logger "trx;LogFilePrefix=Integration_${{ matrix.transport }}" \
+            --collect:"XPlat Code Coverage" \
+            --settings ../build/coverage.runsettings \
+            --filter "${{ matrix.filter }}"
+        working-directory: ./src
+        env:
+          # Each leg receives only the cloud credentials it uses.
+          azure_servicebus_connectionstring: ${{ matrix.servicebus && secrets.azure_servicebus_connectionstring || '' }}
+          azure_eventhub_connectionstring: ${{ matrix.eventhub && secrets.azure_eventhub_connectionstring || '' }}
+          azure_storagecontainer_connectionstring: ${{ matrix.eventhub && secrets.azure_storagecontainer_connectionstring || '' }}
+          amazon_access_key: ${{ matrix.aws && secrets.amazon_access_key || '' }}
+          amazon_secret_access_key: ${{ matrix.aws && secrets.amazon_secret_access_key || '' }}
+          sqlserver_connectionstring: "Server=localhost;Initial Catalog=SlimMessageBus_Outbox;User ID=sa;Password=SuperSecretP@55word;TrustServerCertificate=true;MultipleActiveResultSets=true;"
+
+      - name: Collect integration test results
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        run: |
+          mkdir -p ./test-results
+          find ./src -name "*.trx" | while read file; do
+            grandparent_dir=$(basename $(dirname $(dirname "$file")))
+            filename=$(basename "$file")
+            cp "$file" "./test-results/${grandparent_dir}_${filename}"
+          done
+
+      - name: Upload Test Results
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-cloud-${{ matrix.transport }}
+          path: ./test-results
+
+      - name: Collect integration test coverage
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        run: |
+          mkdir -p ./coverage
+          find ./src -name "coverage.opencover.xml" | while read file; do
+            dir=$(basename $(dirname $(dirname "$file")))
+            guid=$(basename $(dirname "$file"))
+            cp "$file" "./coverage/${dir}_${guid}.opencover.xml"
+          done
+
+      - name: Upload integration test coverage
+        if: ${{ !cancelled() && contains(fromJSON('["success","failure"]'), steps.tests.outcome) }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: coverage-cloud-${{ matrix.transport }}
+          path: ./coverage
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # SonarCloud analysis – trusted pushes only, including local and cloud coverage
+  # ──────────────────────────────────────────────────────────────────────────
+  sonar:
+    needs: [source, build, integration-tests, cloud-tests]
+    if: >-
+      !cancelled() && github.repository == 'zarusz/SlimMessageBus' &&
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/release/')) &&
+      needs.build.result == 'success'
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          repository: ${{ needs.source.outputs.repository }}
+          ref: ${{ needs.source.outputs.sha }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+          cache: false
+
+      - name: Restore dependencies
+        run: dotnet restore $SOLUTION_NAME
+        working-directory: ./src
+
+      - name: Setup Java17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "adopt"
+          java-version: "17"
+
+      - name: Install SonarCloud scanner
+        run: dotnet tool update dotnet-sonarscanner --tool-path ./.sonar/scanner
+
+      - name: Download all coverage reports
+        uses: actions/download-artifact@v6
+        with:
+          pattern: coverage-*
+          path: ./coverage
+          # Jobs can produce identically named runner reports. Preserve each
+          # artifact directory to avoid overwrites during parallel extraction.
+          merge-multiple: false
+
+      - name: Prepare Sonar coverage import
+        shell: pwsh
+        run: ./build/Prepare-SonarCoverage.ps1
+
+      - name: SonarScanner Begin
+        # Coverlet still emits generated static initializers despite exclusions.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          ../.sonar/scanner/dotnet-sonarscanner begin /k:"zarusz_SlimMessageBus" /o:"zarusz" /d:sonar.token="$SONAR_TOKEN" /d:sonar.host.url="https://sonarcloud.io" /d:sonar.cs.opencover.reportsPaths="../coverage-sonar/**/*.opencover.xml" /d:sonar.exclusions="Samples/**/*,Tests/**/*"
+        working-directory: ./src
+
+      - name: Build
+        run: |
+          dotnet build $SOLUTION_NAME \
+            --configuration $SOLUTION_CONFIGURATION \
+            --no-restore
+        working-directory: ./src
+
+      - name: SonarScanner End
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: ../.sonar/scanner/dotnet-sonarscanner end /d:sonar.token="$SONAR_TOKEN"
+        working-directory: ./src
+
+  # Artifacts and Actions summaries work on forks without a checks:write token.
+  report:
+    needs: [build, integration-tests, cloud-tests]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout summary script
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download test results
+        uses: actions/download-artifact@v6
+        with:
+          pattern: test-results-*
+          path: ./test-results
+          merge-multiple: true
+
+      - name: Summarize test results
+        shell: pwsh
+        run: ./build/Write-TestSummary.ps1
+
+  # Configure this stable check as required; cloud jobs are optional before merge.
+  ci:
+    name: CI
+    needs: [source, build, integration-tests]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require build and local tests
+        env:
+          SOURCE_RESULT: ${{ needs.source.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.integration-tests.result }}
+        run: |
+          test "$SOURCE_RESULT" = success
+          test "$BUILD_RESULT" = success
+          test "$TEST_RESULT" = success

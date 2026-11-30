@@ -1,0 +1,501 @@
+name: Release Python Package
+
+# Release Design (PR-based, ruleset-compatible)
+# ==============================================
+# Direct pushes to main are blocked by the 'Require CI checks on main'
+# repository ruleset (tags are NOT covered by it). Release commits therefore
+# land on main through a short-lived release PR, which satisfies the required
+# checks naturally. Steps are ordered from most reversible to least:
+#
+#   1. Build & verify        – no external side effects
+#   2. Pre-flight check      – verify version is not already on PyPI
+#   3. Release PR            – auto-merged (--rebase) once checks pass;
+#                              rebased on origin/main first, so main HEAD
+#                              after merge is the release-notes commit
+#   4. Tag push              – tags the notes commit now on main; tags are
+#                              not blocked by the main-branch ruleset
+#   5. GitHub release        – reversible via `gh release delete`
+#   6. PyPI upload           – IRREVERSIBLE (version number consumed forever)
+#
+# Key design decisions:
+# - PyPI upload is LAST because it is the only truly irreversible step.
+# - A verification step re-checks that origin/main carries the new version
+#   and the tag exists remotely before the GitHub release / PyPI upload run;
+#   the 'bash -l {0}' default shell does NOT enable fail-fast behavior, so
+#   every mutation step sets `set -euo pipefail` explicitly.
+# - A provisional version tag is created before writing release notes (so
+#   write-release-notes sees the correct tags[-1]), then deleted before the
+#   PR merge; the authoritative tag is created on the post-merge main HEAD.
+# - A pre-flight HTTP check to PyPI catches "file already exists" errors
+#   before any mutations begin.
+# - An automatic rollback step runs on failure and reverses completed
+#   mutation steps in reverse order.
+#
+# Rollback matrix:
+#   rebase fails       → nothing to roll back (no external state changed)
+#   dispatch/PR fails  → delete the pushed release branch
+#   checks/merge fail  → close release PR and delete its branch
+#   tag push fails     → nothing new landed (PR already merged; main bump
+#                        stays, which is safe — PyPI was not touched)
+#   release fails      → roll back: delete remote tag; main keeps the bump
+#                        (force-pushes to main are ruleset-blocked, so the
+#                        failed version number is simply skipped next time)
+#   PyPI fails         → roll back: delete GitHub release, delete remote tag;
+#                        main keeps the bump as above
+#   PyPI succeeds      → no rollback possible; an error annotation is added
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "One of major, minor, or patch"
+        required: true
+        type: choice
+        options: [major, minor, patch]
+        default: patch
+  workflow_run:
+    workflows: ["Run tests on pull requests"]
+    types:
+      - completed
+    branches:
+      - main
+  pull_request:
+    branches:
+      - '**'
+
+permissions:
+  contents: write
+  id-token: write
+  pull-requests: write # release PR create/merge/close + rollback
+  actions: write # dispatch pr-tests on the release branch
+
+env:
+  UV_SYSTEM_PYTHON: 1
+  DEFAULT_VERSION_NAME: patch
+
+jobs:
+  deploy-package:
+    runs-on: ubuntu-latest
+    name: ${{ github.event_name == 'pull_request' && '(Dry Run) ' || '' }}Publish Python Package to PyPI
+
+    defaults:
+      run:
+        shell: bash -l {0}
+
+    steps:
+      - name: Verify test workflow succeeded
+        if: github.event_name == 'workflow_run'
+        run: |
+          if [ "${{ github.event.workflow_run.conclusion }}" != "success" ]; then
+            echo "ERROR: Test workflow did not succeed. Conclusion: ${{ github.event.workflow_run.conclusion }}"
+            echo "Skipping release to prevent releasing untested code."
+            exit 1
+          fi
+          echo "✓ Test workflow succeeded, proceeding with release"
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
+
+      - name: Skip if already released
+        id: check_version_bump
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_run" ]; then
+            COMMIT_SUBJECT=$(git log -1 --pretty=%s)
+            if echo "$COMMIT_SUBJECT" | grep -qiE "^(Bump version to |Add release notes for )"; then
+              echo "skip=true" >> $GITHUB_OUTPUT
+              echo "Skipping: subject is a version bump/release notes commit"
+              exit 0
+            fi
+            if echo "$COMMIT_SUBJECT" | grep -qiE "^(chore\(deps\):|chore: update Ollama models list)"; then
+              echo "skip=true" >> $GITHUB_OUTPUT
+              echo "Skipping: bot-maintained dependency commit, no release needed: $COMMIT_SUBJECT"
+              exit 0
+            fi
+            git fetch origin main
+            ORIGIN_SUBJECT=$(git log -1 --pretty=%s origin/main)
+            if echo "$ORIGIN_SUBJECT" | grep -qiE "^(Bump version to |Add release notes for )"; then
+              echo "skip=true" >> $GITHUB_OUTPUT
+              echo "Skipping: origin/main HEAD subject is a version bump/release notes commit"
+              echo "origin/main subject: $ORIGIN_SUBJECT"
+              exit 0
+            fi
+            echo "skip=false" >> $GITHUB_OUTPUT
+            echo "Proceeding with automatic patch release (triggered by successful test workflow)"
+          else
+            echo "skip=false" >> $GITHUB_OUTPUT
+          fi
+          echo "VERSION_NAME=${{ env.DEFAULT_VERSION_NAME }}" >> $GITHUB_ENV
+
+      - name: Setup Python environment
+        uses: actions/setup-python@v7
+        with:
+          python-version: 3.13
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Setup Pixi Environment
+        uses: prefix-dev/setup-pixi@v0.11.2
+        with:
+          pixi-version: v0.69.0
+          cache: true
+          cache-write: ${{ github.event_name == 'workflow_run' }}
+
+      - name: Set version name
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_run" ]; then
+            echo "VERSION_NAME=patch" >> $GITHUB_ENV
+          elif [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "VERSION_NAME=${{ github.event.inputs.version_name || env.DEFAULT_VERSION_NAME }}" >> $GITHUB_ENV
+          else
+            echo "VERSION_NAME=${{ env.DEFAULT_VERSION_NAME }}" >> $GITHUB_ENV
+          fi
+
+      - name: Get current version
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: echo "current_version=$(uv version --short)" >> $GITHUB_ENV
+
+      - name: Calculate new version number
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          CURRENT="${{ env.current_version }}"
+          BUMP_TYPE="${{ env.VERSION_NAME }}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
+          case "$BUMP_TYPE" in
+            major)
+              NEW_MAJOR=$((MAJOR + 1))
+              NEW_VERSION="$NEW_MAJOR.0.0"
+              ;;
+            minor)
+              NEW_MINOR=$((MINOR + 1))
+              NEW_VERSION="$MAJOR.$NEW_MINOR.0"
+              ;;
+            patch)
+              NEW_PATCH=$((PATCH + 1))
+              NEW_VERSION="$MAJOR.$MINOR.$NEW_PATCH"
+              ;;
+            *)
+              echo "ERROR: Unknown bump type: $BUMP_TYPE"
+              exit 1
+              ;;
+          esac
+          echo "version_number=$NEW_VERSION" >> $GITHUB_ENV
+          echo "Current version: $CURRENT"
+          echo "Bump type: $BUMP_TYPE"
+          echo "New version: $NEW_VERSION"
+
+      - name: Display version information
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          echo "version_name: ${{ env.VERSION_NAME }}"
+          echo "current_version: ${{ env.current_version }}"
+          echo "new_version: ${{ env.version_number }}"
+
+      - name: Ensure repo status is clean
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: git status
+
+      - name: Configure Git
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+
+      - name: Bump version with uv
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          echo "Bumping version from ${{ env.current_version }} to ${{ env.version_number }}"
+          uv version --frozen --bump ${{ env.VERSION_NAME }}
+          echo "✓ Version bumped successfully"
+
+      - name: Commit version bump
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          git add pyproject.toml
+          git commit -m "Bump version to ${{ env.version_number }}"
+
+      - name: Create version tag
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          git tag -a "v${{ env.version_number }}" -m "Release version ${{ env.version_number }}"
+          echo "✓ Tag v${{ env.version_number }} created"
+
+      # ─── BUILD & VERIFY (no external side effects) ────────────────────
+
+      - name: Verify llamabot command via pixi lockfile env
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: pixi run llamabot-cli
+
+      - name: Write release notes
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        env:
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          echo "Release notes model: ${{ vars.RELEASE_NOTES_MODEL || 'gpt-5.2' }}"
+          pixi run llamabot configure default-model --model-name="${{ vars.RELEASE_NOTES_MODEL || 'gpt-5.2' }}"
+          pixi run llamabot git write-release-notes
+
+      - name: Commit release notes
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          uv tool install pre-commit
+          pre-commit run --all-files || pre-commit run --all-files
+          git add .
+          git commit -m "Add release notes for ${{ env.version_number }}"
+
+      - name: Build MCP documentation database
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: pixi run python scripts/build_mcp_docs.py
+
+      - name: Verify MCP database exists
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          ls -la llamabot/data/mcp_docs/
+          echo "MCP database files:"
+          find llamabot/data/mcp_docs/ -type f | head -10
+
+      - name: Build package
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: uv build --sdist --wheel
+
+      - name: Verify wheel install and CLI entrypoint in clean uv venv
+        if: steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          WHEEL_PATH="$(pwd)/$(ls dist/*.whl | head -n 1)"
+          UV_SYSTEM_PYTHON=0 uv venv "$TMP_DIR/package-test-env" --python 3.13
+          UV_SYSTEM_PYTHON=0 uv pip install --python "$TMP_DIR/package-test-env/bin/python" -c constraints-ci.txt "llamabot[cli] @ file://$WHEEL_PATH"
+          "$TMP_DIR/package-test-env/bin/llamabot" --help
+          (
+            cd "$TMP_DIR"
+            "$TMP_DIR/package-test-env/bin/python" -c "import llamabot; print(llamabot.__file__)"
+          )
+
+      # ─── PRE-FLIGHT CHECK ─────────────────────────────────────────────
+
+      - name: Check if version already exists on PyPI
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/llamabot/${{ env.version_number }}/json")
+          if [ "$HTTP_CODE" == "200" ]; then
+            echo "::error::Version ${{ env.version_number }} already exists on PyPI. Cannot re-release."
+            exit 1
+          fi
+          echo "✓ Version ${{ env.version_number }} does not exist on PyPI"
+
+      # ─── MUTATIONS (ordered by reversibility: most reversible first) ──
+
+      - name: Capture pre-push state
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        id: pre_push_state
+        run: |
+          git fetch origin main
+          echo "sha=$(git rev-parse origin/main)" >> $GITHUB_OUTPUT
+          echo "Pre-push origin/main SHA: $(git rev-parse origin/main)"
+
+      - name: Rebase on origin/main
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        id: rebase
+        run: |
+          if ! git rebase origin/main; then
+            echo "ERROR: Rebase failed - conflicts with concurrent changes"
+            git status
+            git log --oneline -5
+            exit 1
+          fi
+          echo "✓ Rebase successful"
+          # The provisional tag (created before release notes) now points at a
+          # pre-rebase orphan; the authoritative tag is pushed after the PR
+          # merge, on the rebased notes commit that lands on main.
+          git tag -d "v${{ env.version_number }}" || true
+
+      - name: Push release branch, dispatch tests, and open release PR
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        id: release_pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BRANCH="release/v${{ env.version_number }}"
+          git push origin "HEAD:refs/heads/$BRANCH"
+          # Pushes made with GITHUB_TOKEN do not trigger workflow runs, so
+          # the required checks on this PR would never report and auto-merge
+          # would stall. Dispatch the test workflow on the branch explicitly
+          # (same pattern as update-ollama-models).
+          if ! gh workflow run pr-tests.yaml --ref "$BRANCH"; then
+            echo "::error::Could not dispatch pr-tests on $BRANCH; required checks will never report."
+            exit 1
+          fi
+          PR_BODY="Automated release PR for v${{ env.version_number }} (version bump + release notes). Merged automatically once required checks pass; the tag, GitHub release, and PyPI publish steps then run in run ${{ github.run_id }} of the Release Python Package workflow."
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "Release v${{ env.version_number }}" \
+            --body "$PR_BODY" \
+            > /dev/null
+          PR_NUMBER=$(gh pr view "$BRANCH" --json number --jq .number)
+          echo "number=$PR_NUMBER" >> $GITHUB_OUTPUT
+          echo "✓ Tests dispatched and release PR #$PR_NUMBER opened from $BRANCH"
+
+      - name: Approve workflow runs parked pending approval
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          # Pull-request workflows on PRs created by github-actions[bot] park
+          # at "action_required" until someone with write access approves
+          # them. A parked run reports no check runs, so the required checks
+          # on the release PR would never appear and auto-merge would stall.
+          # Approve those runs ourselves (actions: write). The approval may
+          # race PR creation, so poll briefly before giving up.
+          RUN_IDS=""
+          for ATTEMPT in $(seq 1 10); do
+            RUN_IDS=$(gh api "repos/${{ github.repository }}/actions/runs?head_sha=$HEAD_SHA&status=action_required" --jq '.workflow_runs[].id' 2>/dev/null || true)
+            if [ -n "$RUN_IDS" ]; then break; fi
+            sleep 15
+          done
+          if [ -z "$RUN_IDS" ]; then
+            echo "No action_required workflow runs found on $HEAD_SHA; continuing."
+            exit 0
+          fi
+          APPROVED=false
+          for RUN_ID in $RUN_IDS; do
+            if gh api -X POST "repos/${{ github.repository }}/actions/runs/$RUN_ID/approve" >/dev/null 2>&1; then
+              echo "✓ Approved workflow run $RUN_ID"
+              APPROVED=true
+            else
+              echo "::warning::Could not approve workflow run $RUN_ID. If auto-merge stalls, approve the pending run on the release PR manually."
+            fi
+          done
+          if [ "$APPROVED" != "true" ]; then
+            echo "::warning::Self-approval appears blocked; a maintainer may need to approve the parked run on the release PR."
+          fi
+
+      - name: Wait for checks and merge release PR
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        id: pr_merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER="${{ steps.release_pr.outputs.number }}"
+          if ! gh pr merge "$PR_NUMBER" --rebase --auto --delete-branch=false; then
+            echo "::error::Failed to enable auto-merge on release PR #$PR_NUMBER"
+            exit 1
+          fi
+          echo "Auto-merge enabled; waiting for required checks on PR #$PR_NUMBER..."
+          STATE=""
+          for i in $(seq 1 120); do
+            STATE=$(gh pr view "$PR_NUMBER" --json state --jq .state 2>/dev/null || true)
+            if [ "$STATE" == "MERGED" ] || [ "$STATE" == "CLOSED" ]; then
+              break
+            fi
+            STATE=""
+            sleep 30
+          done
+          if [ "$STATE" != "MERGED" ]; then
+            echo "::error::Release PR #$PR_NUMBER did not merge (state: ${STATE:-unknown})"
+            exit 1
+          fi
+          echo "✓ Release PR #$PR_NUMBER merged"
+
+      - name: Tag release notes commit on main and push tag
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        id: tag_push
+        run: |
+          set -euo pipefail
+          git fetch origin main --tags --force
+          MAIN_SUBJECT=$(git log -1 --pretty=%s origin/main)
+          if [ "$MAIN_SUBJECT" != "Add release notes for ${{ env.version_number }}" ]; then
+            echo "::error::origin/main HEAD is '$MAIN_SUBJECT', expected 'Add release notes for ${{ env.version_number }}'. A concurrent merge may have raced the release PR."
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v${{ env.version_number }}" >/dev/null 2>&1; then
+            echo "::error::Tag v${{ env.version_number }} already exists on the remote (leftover from a partial run?). Resolve manually before re-running."
+            exit 1
+          fi
+          git tag -a "v${{ env.version_number }}" -m "Release version ${{ env.version_number }}" origin/main
+          git push origin "refs/tags/v${{ env.version_number }}"
+          echo "✓ Tag v${{ env.version_number }} pushed on $(git rev-parse v${{ env.version_number }}^{commit})"
+
+      - name: Verify release landed on origin/main
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          git fetch origin main --tags --force
+          PUSHED_VERSION=$(git show origin/main:pyproject.toml | sed -n 's/^version *= *"\(.*\)"/\1/p' | head -n 1)
+          if [ -z "$PUSHED_VERSION" ] || [ "$PUSHED_VERSION" != "${{ env.version_number }}" ]; then
+            echo "::error::origin/main reports version '${PUSHED_VERSION:-not found}', expected '${{ env.version_number }}'. The release did not land; refusing to publish."
+            exit 1
+          fi
+          if ! git ls-remote --exit-code --tags origin "refs/tags/v${{ env.version_number }}" >/dev/null; then
+            echo "::error::Tag v${{ env.version_number }} does not exist on the remote; refusing to publish."
+            exit 1
+          fi
+          echo "✓ origin/main is at version $PUSHED_VERSION and tag v${{ env.version_number }} exists remotely"
+
+      - name: Create release in GitHub repo
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        id: create_release
+        uses: ncipollo/release-action@v1
+        with:
+          bodyFile: "docs/releases/v${{ env.version_number }}.md"
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag: v${{ env.version_number }}
+
+      - name: Publish package (trusted publishing)
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        id: pypi_publish
+        run: uv publish --trusted-publishing always
+
+      - name: Ensure complete
+        if: github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        run: echo "Auto-release complete!"
+
+      # ─── ROLLBACK (runs on any failure during mutation steps) ──────────
+
+      - name: Rollback on failure
+        if: failure() && github.event_name != 'pull_request' && steps.check_version_bump.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error::Release failed! Attempting automatic rollback..."
+          VERSION="v${{ env.version_number }}"
+          PR_NUMBER="${{ steps.release_pr.outputs.number }}"
+
+          if [ "${{ steps.create_release.outcome }}" == "success" ]; then
+            echo "Rolling back: deleting GitHub release $VERSION..."
+            gh release delete "$VERSION" --yes || echo "::warning::Failed to delete GitHub release"
+          fi
+
+          if [ "${{ steps.tag_push.outcome }}" == "success" ]; then
+            echo "Rolling back: deleting remote tag $VERSION..."
+            git push --delete origin "$VERSION" 2>/dev/null || echo "::warning::Failed to delete remote tag"
+          fi
+
+          if [ "${{ steps.pr_merge.outcome }}" == "success" ]; then
+            echo "::warning::Release PR already merged, so main carries the version bump. Direct pushes (including force-pushes) to main are blocked by the ruleset, so the bump stays; the failed version number will be skipped by the next release."
+          else
+            if [ -n "$PR_NUMBER" ]; then
+              echo "Rolling back: closing release PR #$PR_NUMBER..."
+              gh pr close "$PR_NUMBER" --delete-branch || echo "::warning::Failed to close release PR"
+            else
+              echo "Rolling back: deleting stale release branch ${{ github.repository }}:release/v${{ env.version_number }} (if pushed)..."
+              git push origin --delete "release/v${{ env.version_number }}" 2>/dev/null || echo "::warning::No remote release branch to delete"
+            fi
+          fi
+
+          if [ "${{ steps.pypi_publish.outcome }}" == "success" ]; then
+            echo "::error::CRITICAL: PyPI upload succeeded before failure. $VERSION is permanently on PyPI and cannot be removed. You may need to yank it."
+          fi
+
+          echo "Rollback complete. Review warnings above."
