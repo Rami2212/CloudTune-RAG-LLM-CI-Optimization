@@ -1,0 +1,266 @@
+name: Linux Build
+
+on:
+  workflow_call:
+    inputs:
+      flutter_version:
+        required: true
+        type: string
+      workflow_profile:
+        required: false
+        type: string
+        default: "ci"
+      artifact_name:
+        required: false
+        type: string
+        default: "Linux"
+      include_metadata_defines:
+        required: false
+        type: boolean
+        default: false
+      include_dev_define:
+        required: false
+        type: boolean
+        default: false
+      package_release_artifacts:
+        required: false
+        type: boolean
+        default: false
+      extra_build_args:
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  build-linux:
+    name: Build Linux (${{ inputs.workflow_profile }})
+    runs-on: ubuntu-latest
+    container:
+      # Official Arch base-devel image from 2024-06-22. Pin the digest so a
+      # rolling registry tag cannot silently raise the glibc build baseline.
+      image: docker.io/archlinux/archlinux@sha256:5d1e369287cc90a15fcdc82bb362b206742676912bb8110411b5be24ab45bbca
+    env:
+      # Keep the complete package set on a GLIBC 2.39 snapshot. This stays
+      # within the GLIBC 2.35-2.41 compatibility range while retaining the
+      # compatible WPEWebKit 2.44.2 stack.
+      ARCHLINUX_ARCHIVE_DATE: 2024/07/01
+      ARCHLINUX_PACKAGE_SET: 2024-07-01-glibc-2.39-v1
+      ARCHLINUX_GLIBC_VERSION: "2.39"
+      ARCHLINUX_GLIBC_PACKAGE_VERSION: "2.39+r52+gf8e4623421-1"
+      WPE_RUNTIME_RELEASE: wpewebkit-2.54.2-2
+      WPE_RUNTIME_ASSET: wpewebkit-2.54.2-2-linux-x86_64-glibc-2.39.tar.xz
+      WPE_RUNTIME_SHA256: bae4e211015a7e7efd69a23c54915e88aef8db7d6b296daa9bbf861f9046b0af
+    steps:
+      - name: Cache archived Arch packages
+        uses: actions/cache@v6
+        with:
+          path: /var/cache/pacman/pkg
+          key: archlinux-packages-${{ runner.arch }}-${{ env.ARCHLINUX_PACKAGE_SET }}
+
+      - name: Install Linux build dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "$ARCHLINUX_ARCHIVE_DATE" > /etc/pacman.d/mirrorlist
+
+          # Archived repositories do not provide signed database files and
+          # some historical package signing keys are expired. Use a temporary
+          # config only while resolving this pinned package set; the image's
+          # normal pacman configuration is never modified.
+          cp /etc/pacman.conf /tmp/pacman-ci.conf
+          sed -i \
+            -e 's/^SigLevel[[:space:]]*=.*/SigLevel = Optional TrustAll/' \
+            -e 's/^LocalFileSigLevel[[:space:]]*=.*/LocalFileSigLevel = Optional TrustAll/' \
+            /tmp/pacman-ci.conf
+
+          # The base image is from before the archive snapshot, so this is an
+          # upgrade to the pinned snapshot, never a downgrade of a rolling
+          # image.
+          pacman --config /tmp/pacman-ci.conf -Syyu \
+            --noconfirm --disable-download-timeout
+          pacman --config /tmp/pacman-ci.conf -S --needed \
+            --noconfirm --disable-download-timeout \
+            "glibc=$ARCHLINUX_GLIBC_PACKAGE_VERSION" \
+            curl dpkg git jq clang cmake ninja patchelf python rpm-tools \
+            unzip wget xz gtk3 libx11 libxi gstreamer \
+            libkeybinder3 libsecret wpewebkit \
+            gst-plugins-bad libinput enchant libtasn1 hyphen
+          # libWPEWebKit's DT_NEEDED closure needs these from the container;
+          # the bundler copies them into the Linux package:
+          # libinput (libinput.so.10), enchant (libenchant-2.so.2),
+          # libtasn1 (libtasn1.so.6), hyphen (libhyphen.so.0).
+
+          git config --global --add safe.directory '*'
+          pacman -Q glibc wpewebkit libwpe wpebackend-fdo
+          test "$(pacman -Q glibc | awk '{print $2}')" = "$ARCHLINUX_GLIBC_PACKAGE_VERSION"
+          test "$(getconf GNU_LIBC_VERSION | awk '{print $2}')" = "$ARCHLINUX_GLIBC_VERSION"
+          test "$(pkg-config --modversion wpe-webkit-2.0)" = "2.44.2"
+          rm -f /tmp/pacman-ci.conf
+
+      # The pinned Arch image does not include Git. Install the build
+      # dependencies first so checkout can use Git and initialize submodules.
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Test WPE runtime packaging
+        run: python3 test/tools/wpe_runtime_test.py
+
+      - name: Download relocatable WPE runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="build/$WPE_RUNTIME_ASSET"
+          runtime_dir="build/wpe-runtime"
+          url="https://github.com/mumu-lhl/wpewebkit-build/releases/download/$WPE_RUNTIME_RELEASE/$WPE_RUNTIME_ASSET"
+
+          rm -rf "$runtime_dir"
+          mkdir -p "$runtime_dir"
+          curl --fail --location --retry 3 "$url" --output "$archive"
+          printf '%s  %s\n' "$WPE_RUNTIME_SHA256" "$archive" | sha256sum --check -
+          tar --extract --xz --no-same-owner --file "$archive" --directory "$runtime_dir"
+          rm -f "$archive"
+
+          grep -Fx "WPEWebKit version: 2.54.2" "$runtime_dir/WPEWEBKIT-BUILD-INFO.txt"
+          grep -Fx "glibc version: $ARCHLINUX_GLIBC_VERSION" "$runtime_dir/WPEWEBKIT-BUILD-INFO.txt"
+          test -f "$runtime_dir/usr/lib/libWPEWebKit-2.0.so.1"
+          test -x "$runtime_dir/usr/lib/wpe-webkit-2.0/WPENetworkProcess"
+          test -x "$runtime_dir/usr/lib/wpe-webkit-2.0/WPEWebProcess"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ inputs.flutter_version }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Linux
+        shell: bash
+        run: |
+          BUILD_ARGS="${{ inputs.extra_build_args }}"
+          if [[ "${{ inputs.include_dev_define }}" == "true" ]]; then
+            BUILD_ARGS="$BUILD_ARGS --dart-define=DEV=true"
+          fi
+          if [[ "${{ inputs.include_metadata_defines }}" == "true" ]]; then
+            COMMIT_HASH="${GITHUB_SHA:0:7}"
+            if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+              COMMIT_HASH="$(git rev-parse --short HEAD)"
+            fi
+            BUILD_ARGS="$BUILD_ARGS --dart-define=GIT_COMMIT_HASH=$COMMIT_HASH --dart-define=BUILD_TIMESTAMP=$(date +%s)"
+          fi
+          flutter build linux $BUILD_ARGS
+
+      - name: Normalize Flutter Linux bundle path
+        shell: bash
+        run: |
+          set -euxo pipefail
+          legacy_release_dir="build/linux/x64/release"
+          if [[ -d "$legacy_release_dir/bundle" ]]; then
+            exit 0
+          fi
+
+          bundle_binary=$(find build/linux/x64 -type f \
+            -path '*/release/bundle/ciyue' -print -quit)
+          if [[ -z "$bundle_binary" ]]; then
+            echo "Could not locate the Flutter Linux release bundle" >&2
+            find build/linux/x64 -maxdepth 6 -type f -name ciyue -print >&2
+            exit 1
+          fi
+
+          release_dir=$(dirname "$(dirname "$bundle_binary")")
+          relative_release_dir=$(realpath --relative-to="build/linux/x64" "$release_dir")
+          ln -s "$relative_release_dir" "$legacy_release_dir"
+
+      - name: Bundle Libraries
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="build/linux/x64/release/bundle"
+          BUNDLE_LIB_DIR="$BUNDLE_DIR/lib"
+
+          # Use the prebuilt relocatable library and its matching helper processes.
+          # It resolves absolute runtime paths from its own DSO location; a
+          # relative ELF string replacement breaks bubblewrap's read-only /lib.
+          WPE_STAGE="build/wpe-runtime/usr/lib"
+          test -f "$WPE_STAGE/libWPEWebKit-2.0.so.1"
+          find "$BUNDLE_LIB_DIR" -maxdepth 1 -name 'libWPEWebKit-2.0.so*' -delete
+          cp -a "$WPE_STAGE"/libWPEWebKit-2.0.so* "$BUNDLE_LIB_DIR/"
+          WPE_RUNTIME_DIR="$BUNDLE_LIB_DIR/wpe-webkit-2.0"
+          rm -rf "$WPE_RUNTIME_DIR"
+          cp -a "$WPE_STAGE/wpe-webkit-2.0/." "$WPE_RUNTIME_DIR/"
+
+          python3 tools/patch_wpe_sandbox_paths.py "$BUNDLE_LIB_DIR"
+
+          for helper in WPENetworkProcess WPEWebProcess; do
+            patchelf --set-rpath '$ORIGIN/..' "$WPE_RUNTIME_DIR/$helper"
+          done
+
+          # Resolve the complete DT_NEEDED closure instead of maintaining a
+          # fragile list of WPE, codec, tray and hotkey libraries by hand.
+          python3 tools/bundle_linux_dependencies.py \
+            --bundle "$BUNDLE_DIR" \
+            --search /usr/lib
+
+          patchelf --force-rpath --set-rpath '$ORIGIN/lib' "$BUNDLE_DIR/ciyue"
+          mv "$BUNDLE_DIR/ciyue" "$BUNDLE_DIR/ciyue.bin"
+          cp linux/packaging/ciyue-launcher.sh "$BUNDLE_DIR/ciyue"
+          chmod +x "$BUNDLE_DIR/ciyue"
+
+      - name: Verify Linux bundle dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="build/linux/x64/release/bundle"
+          # This checks DT_NEEDED names against the bundle itself. Unlike ldd,
+          # it cannot silently satisfy missing libraries from the CI container.
+          python3 tools/bundle_linux_dependencies.py \
+            --bundle "$BUNDLE_DIR" \
+            --verify-only
+
+      - name: Compression
+        if: ${{ inputs.package_release_artifacts }}
+        run: tar -cJvf ciyue-linux.tar.xz build/linux/x64/release/bundle/*
+
+      - name: Build AppImage
+        if: ${{ inputs.package_release_artifacts }}
+        run: |
+          wget -O appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool
+          mv appimagetool /usr/local/bin/
+
+          ./tools/build_appimage.sh
+          mv Ciyue-x86_64.AppImage Ciyue-latest-x86_64.AppImage
+          mv Ciyue-x86_64.AppImage.zsync Ciyue-latest-x86_64.AppImage.zsync
+
+      - name: Build Deb
+        if: ${{ inputs.package_release_artifacts }}
+        run: |
+          ./tools/build_deb.sh
+          mv *.deb ciyue-x86_64.deb
+
+      - name: Build rpm
+        if: ${{ inputs.package_release_artifacts }}
+        run: |
+          ./tools/build_rpm.sh
+          mv ciyue-*.x86_64.rpm ciyue-x86_64.rpm
+
+      - name: Upload bundle
+        if: ${{ !inputs.package_release_artifacts }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: build/linux/x64/release/bundle/
+          if-no-files-found: error
+
+      - name: Upload release artifacts
+        if: ${{ inputs.package_release_artifacts }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: |
+            ciyue-linux.tar.xz
+            Ciyue-latest-x86_64.AppImage
+            *.zsync
+            ciyue-x86_64.deb
+            ciyue-x86_64.rpm
+          if-no-files-found: error

@@ -1,0 +1,86 @@
+name: Docker image test
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - 'quarkdown-html/**'
+      - 'quarkdown-html-pdf/**'
+      - '.github/workflows/docker-image-test.yml'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle/**'
+  workflow_dispatch:
+
+concurrency:
+  group: docker-image-test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+    - name: Check Chrome version pin is in sync
+      run: |
+        PROPERTIES=quarkdown-html-pdf/scripts/chrome.properties
+        VERSION=$(grep '^version=' $PROPERTIES | cut -d= -f2)
+        if ! grep -q "HEADLESS_SHELL_VERSION=$VERSION" Dockerfile; then
+          echo "ERROR: Dockerfile HEADLESS_SHELL_VERSION is out of sync with $PROPERTIES ($VERSION)"
+          exit 1
+        fi
+
+    - name: Check browser archive checksums match the pinned ones
+      run: |
+        PROPERTIES=quarkdown-html-pdf/scripts/chrome.properties
+        VERSION=$(grep '^version=' $PROPERTIES | cut -d= -f2)
+        for PLATFORM in linux64 mac-arm64 mac-x64 win64; do
+          PINNED=$(grep "^$PLATFORM=" $PROPERTIES | cut -d= -f2)
+          ACTUAL=$(curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/$VERSION/$PLATFORM/chrome-headless-shell-$PLATFORM.zip" | sha256sum | cut -d' ' -f1)
+          if [ "$ACTUAL" != "$PINNED" ]; then
+            echo "ERROR: SHA-256 mismatch for chrome-headless-shell-$PLATFORM.zip: expected $PINNED, got $ACTUAL"
+            exit 1
+          fi
+          echo "chrome-headless-shell-$PLATFORM.zip OK"
+        done
+
+    - name: Build Docker image
+      run: docker build -t quarkdown:test .
+
+    - name: Install PDF inspection tools
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+
+    - name: Test HTML output
+      run: |
+        workdir="$(mktemp -d)"
+        chmod 777 "$workdir"
+        cat <<'EOF' > "$workdir/main.qd"
+        .docname {test}
+
+        QuarkdownHtmlSmokeCheck
+        EOF
+
+        docker run --rm -v "$workdir:/work" -w /work quarkdown:test c main.qd -o output
+
+        test -f "$workdir/output/test/index.html"
+        test -s "$workdir/output/test/index.html"
+        grep -F "QuarkdownHtmlSmokeCheck" "$workdir/output/test/index.html"
+
+    - name: Test PDF output
+      run: |
+        workdir="$(mktemp -d)"
+        chmod 777 "$workdir"
+        cat <<'EOF' > "$workdir/main.qd"
+        .docname {test}
+
+        QuarkdownPdfSmokeCheck
+        EOF
+
+        docker run --rm -v "$workdir:/work" -w /work quarkdown:test c main.qd -o output --pdf
+
+        test -f "$workdir/output/test.pdf"
+        test -s "$workdir/output/test.pdf"
+        pdftotext "$workdir/output/test.pdf" - | tee "$workdir/test.txt"
+        grep -F "QuarkdownPdfSmokeCheck" "$workdir/test.txt"

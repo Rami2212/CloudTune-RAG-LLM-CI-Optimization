@@ -1,0 +1,136 @@
+# This workflow will install Python dependencies, run tests and lint with a single version of Python
+# For more information see: https://help.github.com/actions/language-and-framework-guides/using-python-with-github-actions
+
+name: test
+
+on:
+  pull_request:
+    branches: [ master ]
+
+jobs:
+  tests:
+    name: "Python ${{ matrix.python-version }}${{ matrix.sqlalchemy && format(' / SQLAlchemy {0}', matrix.sqlalchemy) || '' }}"
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        # an empty value keeps the locked SQLAlchemy; with a value in the
+        # dimension the include below adds a job instead of extending 3.11
+        sqlalchemy: [""]
+        include:
+          # the lowest supported SQLAlchemy, the other jobs use the locked one
+          - python-version: "3.11"
+            sqlalchemy: "2.0.50"
+      fail-fast: false
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_USER: username
+          MYSQL_PASSWORD: password
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: testsuite
+        ports:
+          - 3306:3306
+        options: --health-cmd="mysqladmin ping" --health-interval=10s --health-timeout=5s --health-retries=3
+
+      postgres:
+        image: postgres:10.8
+        env:
+          POSTGRES_USER: username
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: testsuite
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5 --name postgres
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        submodules: false
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Install Poetry
+      uses: snok/install-poetry@v1.4
+      with:
+        version: 2.3.2
+        virtualenvs-create: false
+
+    - name: Poetry details
+      run: |
+        poetry --version
+        poetry config --list
+
+    - name: Install dependencies
+      run: poetry install --extras "all"
+
+    - name: Install the lowest supported SQLAlchemy
+      if: matrix.sqlalchemy
+      run: pip install "sqlalchemy[asyncio]==${{ matrix.sqlalchemy }}"
+
+    - name: Grant MySQL global privileges
+      # The schema-per-model tests create extra databases for cross-schema
+      # FKs/M2M; the default GH Actions service container only grants the
+      # user access to MYSQL_DATABASE. Mirror what scripts/mysql-init/ does
+      # for local docker-compose runs.
+      run: mysql -h 127.0.0.1 -uroot -ppassword -e "GRANT ALL PRIVILEGES ON *.* TO 'username'@'%'; FLUSH PRIVILEGES;"
+
+    - name: Run mysql
+      env:
+        DATABASE_URL: "mysql://username:password@127.0.0.1:3306/testsuite"
+      run: bash scripts/test.sh
+
+    - name: Connect to PostgreSQL with CLI
+      run: docker exec postgres psql -U username -c 'SELECT VERSION();' testsuite
+
+    - name: Show max connections
+      run: docker exec postgres psql -U username -c 'SHOW max_connections;' testsuite
+
+    - name: Alter max connections
+      run: |
+        
+        docker exec -i postgres bash << EOF
+          sed -i -e 's/max_connections = 100/max_connections = 1000/' /var/lib/postgresql/data/postgresql.conf
+          sed -i -e 's/shared_buffers = 128MB/shared_buffers = 512MB/' /var/lib/postgresql/data/postgresql.conf
+        EOF
+        docker restart --time 0 postgres
+        until docker exec postgres pg_isready -U username -h localhost; do sleep 1; done
+
+    - name: Show max connections
+      run: docker exec postgres psql -U username -c 'SHOW max_connections;' testsuite
+
+    - name: Run postgres
+      env:
+        DATABASE_URL: "postgresql://username:password@localhost:5432/testsuite"
+      run: bash scripts/test.sh
+
+    - name: Run sqlite
+      env:
+        DATABASE_URL: "sqlite:///testsuite"
+      run: bash scripts/test.sh
+
+    - name: Run sqlite with the deprecated map relation traversal
+      # the map traversal stays selectable until 0.31.0, one run without
+      # coverage keeps the whole suite passing in that mode too
+      if: matrix.python-version == '3.11' && !matrix.sqlalchemy
+      env:
+        DATABASE_URL: "sqlite:///testsuite"
+        ORMAR_RELATION_TRAVERSAL: map
+      run: PYTHONPATH=. pytest -q -W "ignore::DeprecationWarning" tests/
+
+    - name: Upload coverage
+      uses: codecov/codecov-action@v7.1.1
+      with:
+        name: codecov-umbrella
+        token: ${{ secrets.CODCOV_TOKEN }}
+        verbose: true
+
+    - name: Test & publish code coverage
+      uses: paambaati/codeclimate-action@v9.0.0
+      if: github.event.pull_request.head.repo.full_name == 'collerek/ormar'
+      env:
+        CC_TEST_REPORTER_ID:  ${{ secrets.CC_COVERAGE_TOKEN }}

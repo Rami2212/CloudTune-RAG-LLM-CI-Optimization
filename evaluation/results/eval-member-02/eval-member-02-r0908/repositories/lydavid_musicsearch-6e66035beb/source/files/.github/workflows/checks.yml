@@ -1,0 +1,89 @@
+name: Checks
+
+on:
+  push:
+    paths-ignore:
+      - "**.md"
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # When we change the name of this job, make sure to update GitHub's branch protection to the new name
+  checks:
+    timeout-minutes: 30
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: nschloe/action-cached-lfs-checkout@385a8ecc719e50b8c71af6ab01a624b486b7c3bc # v1
+        with:
+          token: ${{ secrets.PAT }}
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: false
+          swap-storage: true
+
+      - id: setup
+        uses: ./.github/actions/setup
+
+      - uses: szenius/set-timezone@1f9716b0f7120e344f0c62bb7b1ee98819aefd42 # v2.0
+        with:
+          timezoneLinux: "America/Toronto"
+
+      - name: Konsist architecture unit tests
+        run: ./gradlew konsist-test:test --rerun-tasks
+
+      # Includes detekt, verifySqlDelightMigration
+      - name: Perform checks on all modules
+        id: all-checks
+        if: ${{ !cancelled() }}
+        run: ./gradlew check
+
+      - name: Verify screenshot tests
+        id: verify-screenshots
+        if: ${{ !cancelled() }}
+        run: ./gradlew verifyPaparazzi
+
+      - name: Delete all snapshot golden
+        if: ${{ !cancelled() && steps.verify-screenshots.outcome == 'failure' }}
+        run: find . -type f ! -path '*/build/*' -a -path '*/snapshots/images/*' | xargs -I {} rm {}
+
+      - name: Generate new screenshots if verification failed
+        id: screenshotsrecord
+        if: ${{ !cancelled() && steps.verify-screenshots.outcome == 'failure' && !startsWith(github.ref, 'refs/heads/renovate/') }}
+        run: |
+          ./gradlew recordPaparazzi
+
+      - name: Push new screenshots if available
+        if: ${{ !cancelled() && steps.screenshotsrecord.outcome == 'success' }}
+        run: |
+          git pull --autostash
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git add '**\/*.png'
+          git commit -m "chore: rerecord snapshot tests [skip ci]" || echo "No changes to commit"
+          git push
+
+  ios-checks:
+    timeout-minutes: 60
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - id: setup
+        uses: ./.github/actions/setup
+
+      - run: ./gradlew iosSimulatorArm64Test

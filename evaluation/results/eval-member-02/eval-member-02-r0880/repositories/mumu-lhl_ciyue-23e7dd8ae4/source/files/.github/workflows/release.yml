@@ -1,0 +1,423 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    uses: ./.github/workflows/android-build.yml
+    secrets: inherit
+    with:
+      flutter_version: 3.50.1
+      workflow_profile: release
+      build_mode: release_common
+      artifact_name: APK
+      signing_required: true
+
+  build-android-full:
+    uses: ./.github/workflows/android-build.yml
+    secrets: inherit
+    with:
+      flutter_version: 3.50.1
+      workflow_profile: release
+      build_mode: release_full
+      artifact_name: APK-FULL
+      signing_required: true
+
+  build-windows:
+    uses: ./.github/workflows/windows-build.yml
+    with:
+      flutter_version: 3.50.1
+      workflow_profile: release
+      artifact_name: Windows
+      package_release_artifacts: true
+
+  build-linux:
+    uses: ./.github/workflows/linux-build.yml
+    with:
+      flutter_version: 3.50.1
+      workflow_profile: release
+      artifact_name: Linux
+      package_release_artifacts: true
+
+  build-macos:
+    uses: ./.github/workflows/macos-build.yml
+    with:
+      flutter_version: 3.50.1
+      workflow_profile: release
+      artifact_name: macOS
+      package_release_artifacts: true
+
+  build-flatpak:
+    needs: build-linux
+    uses: ./.github/workflows/flatpak-build.yml
+
+  build-extension:
+    uses: ./.github/workflows/browser-extension-build.yml
+    with:
+      workflow_profile: release
+      artifact_name: Extension
+
+  release:
+    name: Release
+    if: github.ref_name != 'nightly'
+    runs-on: ubuntu-latest
+    needs: [build-android, build-android-full, build-windows, build-linux, build-macos, build-flatpak, build-extension]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Keep nightly and preview tags out of stable release ranges. Preview
+      # releases may follow another preview release, but stable releases must
+      # always compare with the previous stable release.
+      - name: Generate stable release notes
+        id: git-cliff-stable
+        if: ${{ !contains(github.ref_name, '-alpha') && !contains(github.ref_name, '-beta') }}
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: github
+          args: --current
+        env:
+          OUTPUT: RELEASE_NOTES.md
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_CLIFF_TAG_PATTERN: '^v[0-9]+[.][0-9]+[.][0-9]+$'
+
+      - name: Generate preview release notes
+        id: git-cliff-preview
+        if: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: github
+          args: --current
+        env:
+          OUTPUT: RELEASE_NOTES.md
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_CLIFF_TAG_PATTERN: '^v[0-9]+[.][0-9]+[.][0-9]+(-(alpha|beta)[.][0-9]+(-[0-9]+)?)?$'
+
+      - name: Add system requirements to release notes
+        shell: bash
+        run: |
+          {
+            cat .github/release-notes/system-requirements.md
+            echo
+            cat RELEASE_NOTES.md
+          } > "$RUNNER_TEMP/RELEASE_NOTES.md"
+          mv "$RUNNER_TEMP/RELEASE_NOTES.md" RELEASE_NOTES.md
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.50.1
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+
+      - name: Checkout GitHub Pages
+        uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+          path: gh-pages
+          fetch-depth: 1
+
+      - name: Prepare signed desktop update feed
+        shell: bash
+        env:
+          DESKTOP_UPDATER_KEY_BUNDLE_BASE64: ${{ secrets.DESKTOP_UPDATER_KEY_BUNDLE_BASE64 }}
+          DESKTOP_UPDATER_KEY_BUNDLE_PASSPHRASE: ${{ secrets.DESKTOP_UPDATER_KEY_BUNDLE_PASSPHRASE }}
+          UPDATE_BASE_URL: https://mumulhl.eu.org/Ciyue/updates
+        run: |
+          set -euo pipefail
+
+          : "${DESKTOP_UPDATER_KEY_BUNDLE_BASE64:?Set DESKTOP_UPDATER_KEY_BUNDLE_BASE64 in repository secrets}"
+          : "${DESKTOP_UPDATER_KEY_BUNDLE_PASSPHRASE:?Set DESKTOP_UPDATER_KEY_BUNDLE_PASSPHRASE in repository secrets}"
+
+          version_with_build="$(grep -m1 '^version:' pubspec.yaml | cut -d: -f2- | sed 's/[[:space:]\"]//g')"
+          version="${version_with_build%%+*}"
+          build_number=""
+          if [[ "$version_with_build" == *+* ]]; then
+            build_number="${version_with_build#*+}"
+          fi
+
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [[ "$tag_version" != "$version" ]]; then
+            echo "Git tag $GITHUB_REF_NAME does not match pubspec version $version" >&2
+            exit 1
+          fi
+
+          channel="stable"
+          if [[ "$version" == *-alpha* || "$version" == *-beta* ]]; then
+            # Alpha and beta releases share one opt-in preview stream.
+            channel="preview"
+          fi
+
+          windows_archive="$(find Windows -maxdepth 2 -type f -name 'ciyue-windows.zip' -print -quit)"
+          linux_archive="$(find Linux -maxdepth 2 -type f -name 'ciyue-linux.tar.xz' -print -quit)"
+          if [[ -z "$windows_archive" || -z "$linux_archive" ]]; then
+            echo "Windows or Linux release archive is missing" >&2
+            exit 1
+          fi
+
+          input_root="$RUNNER_TEMP/desktop-update-input"
+          update_root="$RUNNER_TEMP/desktop-updates"
+          rm -rf "$input_root" "$update_root"
+          mkdir -p "$input_root/windows" "$input_root/linux" \
+            "$update_root/releases/$version/windows" \
+            "$update_root/releases/$version/linux"
+
+          unzip -q "$windows_archive" -d "$input_root/windows"
+          tar -xJf "$linux_archive" -C "$input_root/linux"
+
+          linux_binary="$(find "$input_root/linux" -path '*/bundle/ciyue' -print -quit)"
+          if [[ -z "$linux_binary" ]]; then
+            echo "Could not locate the extracted Linux bundle" >&2
+            exit 1
+          fi
+          linux_input="$(dirname "$linux_binary")"
+
+          bundle_file="$RUNNER_TEMP/desktop-updater.dukey"
+          printf '%s' "$DESKTOP_UPDATER_KEY_BUNDLE_BASE64" | base64 --decode > "$bundle_file"
+          DESKTOP_UPDATER_KEY_BUNDLE_PASSPHRASE="$DESKTOP_UPDATER_KEY_BUNDLE_PASSPHRASE" \
+            dart run desktop_updater:release keys import \
+              --input "$bundle_file" \
+              --passphrase-env DESKTOP_UPDATER_KEY_BUNDLE_PASSPHRASE
+          rm -f "$bundle_file"
+
+          release_asset_base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          windows_artifact_url="$release_asset_base/Ciyue-${version}-windows.zip"
+          linux_artifact_url="$release_asset_base/Ciyue-${version}-linux.zip"
+
+          windows_output="$update_root/releases/$version/windows"
+          linux_output="$update_root/releases/$version/linux"
+          windows_package_args=(
+            --input "$input_root/windows"
+            --output "$windows_output"
+            --package-id ciyue
+            --app-name Ciyue
+            --version "$version"
+            --platform windows
+            --channel "$channel"
+            --artifact-url "$windows_artifact_url"
+            --install-strategy wholeDirectoryReplace
+          )
+          linux_package_args=(
+            --input "$linux_input"
+            --output "$linux_output"
+            --package-id org.eu.mumulhl.ciyue
+            --app-name Ciyue
+            --version "$version"
+            --platform linux
+            --channel "$channel"
+            --artifact-url "$linux_artifact_url"
+            --install-strategy wholeDirectoryReplace
+          )
+          if [[ -n "$build_number" ]]; then
+            windows_package_args+=(--build-number "$build_number")
+            linux_package_args+=(--build-number "$build_number")
+          fi
+
+          dart run desktop_updater:package "${windows_package_args[@]}"
+          dart run desktop_updater:package "${linux_package_args[@]}"
+
+          # The release action uploads every file in these two directories.
+          cp "$windows_output/Ciyue-${version}-windows.zip" \
+            "Windows/Ciyue-${version}-windows.zip"
+          cp "$linux_output/Ciyue-${version}-linux.zip" \
+            "Linux/Ciyue-${version}-linux.zip"
+
+          archive="$update_root/app-archive.json"
+          mkdir -p "$update_root"
+          if [[ -f gh-pages/updates/app-archive.json ]]; then
+            cp gh-pages/updates/app-archive.json "$archive"
+          else
+            printf '{\n  "schemaVersion": 3,\n  "appName": "Ciyue",\n  "items": []\n}\n' > "$archive"
+          fi
+
+          # app_archive upsert intentionally requires an unsigned input. The
+          # final signed envelope is added only after both platform items exist.
+          python3 - "$archive" <<'PY'
+          import json
+          import sys
+
+          archive_path = sys.argv[1]
+          with open(archive_path, encoding="utf-8") as handle:
+              archive = json.load(handle)
+          if not isinstance(archive, dict):
+              raise SystemExit("app-archive.json must be a JSON object")
+          archive.pop("signature", None)
+          with open(archive_path, "w", encoding="utf-8") as handle:
+              json.dump(archive, handle, indent=2, ensure_ascii=False)
+              handle.write("\n")
+          PY
+
+          archive_item_args=(
+            --archive "$archive"
+            --app-name Ciyue
+            --version "$version"
+            --channel "$channel"
+          )
+          if [[ -n "$build_number" ]]; then
+            archive_item_args+=(--build-number "$build_number")
+          fi
+          dart run desktop_updater:app_archive upsert \
+            "${archive_item_args[@]}" \
+            --platform windows \
+            --release-url "$UPDATE_BASE_URL/releases/$version/windows/release.json"
+          dart run desktop_updater:app_archive upsert \
+            "${archive_item_args[@]}" \
+            --platform linux \
+            --release-url "$UPDATE_BASE_URL/releases/$version/linux/release.json"
+
+          dart run desktop_updater:release sign \
+            --release "$windows_output/release.json" \
+            --config desktop_updater.yaml
+          dart run desktop_updater:release sign \
+            --release "$linux_output/release.json" \
+            --config desktop_updater.yaml
+          dart run desktop_updater:release sign \
+            --app-archive "$archive" \
+            --config desktop_updater.yaml
+
+      - name: Add release artifact links
+        shell: bash
+        env:
+          RELEASE_ASSET_BASE: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          # Derive the macOS requirement from the Xcode project so the
+          # release notes cannot drift away from the actual deployment target.
+          deployment_target=$(sed -n 's/.*MACOSX_DEPLOYMENT_TARGET = \([0-9][0-9.]*\);.*/\1/p' macos/Runner.xcodeproj/project.pbxproj | head -n1)
+          if [[ -z "$deployment_target" ]]; then
+            echo "MACOSX_DEPLOYMENT_TARGET not found in project.pbxproj" >&2
+            exit 1
+          fi
+          macos_major="${deployment_target%%.*}"
+          case "$macos_major" in
+            11) macos_codename="Big Sur" ;;
+            12) macos_codename="Monterey" ;;
+            13) macos_codename="Ventura" ;;
+            14) macos_codename="Sonoma" ;;
+            15) macos_codename="Sequoia" ;;
+            26) macos_codename="Tahoe" ;;
+            *) macos_codename="" ;;
+          esac
+          macos_requirement="Requires macOS ${macos_major}${macos_codename:+ ($macos_codename)} or later. The disk image is a universal build."
+          # LaunchAtLogin relies on SMAppService, which only exists on 13+.
+          if (( macos_major < 13 )); then
+            macos_launch_note="Launch at login needs macOS 13 (Ventura) or later; on macOS ${macos_major} the toggle has no effect."
+          else
+            macos_launch_note=""
+          fi
+
+          {
+            cat <<EOF
+          ## Downloads
+
+          ### Android
+
+          | Architecture | Common APK | Full APK |
+          | --- | --- | --- |
+          | Universal (armeabi-v7a, arm64-v8a, x86_64) | [Download](${RELEASE_ASSET_BASE}/ciyue-universal-release.apk) | [Download](${RELEASE_ASSET_BASE}/ciyue-universal-full.apk) |
+          | armeabi-v7a (32-bit ARM) | [Download](${RELEASE_ASSET_BASE}/ciyue-armeabi-v7a-release.apk) | [Download](${RELEASE_ASSET_BASE}/ciyue-armeabi-v7a-full.apk) |
+          | arm64-v8a (64-bit ARM) | [Download](${RELEASE_ASSET_BASE}/ciyue-arm64-v8a-release.apk) | [Download](${RELEASE_ASSET_BASE}/ciyue-arm64-v8a-full.apk) |
+          | x86_64 | [Download](${RELEASE_ASSET_BASE}/ciyue-x86_64-release.apk) | [Download](${RELEASE_ASSET_BASE}/ciyue-x86_64-full.apk) |
+
+          > **Android Common vs Full:** Common uses Android's system folder picker and copies selected dictionaries/audio into app-private storage, so it does not require broad storage access. Full requires the "Manage all files" permission on Android 11+ and reads dictionaries/audio directly from the selected external folder, avoiding the extra copy and saving storage.
+
+          ### Windows
+
+          | Artifact | Download |
+          | --- | --- |
+          | Installer | [ciyue-installer.exe](${RELEASE_ASSET_BASE}/ciyue-installer.exe) |
+          | Portable bundle | [ciyue-windows.zip](${RELEASE_ASSET_BASE}/ciyue-windows.zip) |
+
+          ### Linux
+
+          | Artifact | Download |
+          | --- | --- |
+          | AppImage | [Ciyue-latest-x86_64.AppImage](${RELEASE_ASSET_BASE}/Ciyue-latest-x86_64.AppImage) |
+          | Debian package | [ciyue-x86_64.deb](${RELEASE_ASSET_BASE}/ciyue-x86_64.deb) |
+          | RPM package | [ciyue-x86_64.rpm](${RELEASE_ASSET_BASE}/ciyue-x86_64.rpm) |
+          | Portable tarball | [ciyue-linux.tar.xz](${RELEASE_ASSET_BASE}/ciyue-linux.tar.xz) |
+          | Flatpak | [ciyue-x86_64.flatpak](${RELEASE_ASSET_BASE}/ciyue-x86_64.flatpak) |
+
+          ### macOS
+
+          ${macos_requirement}
+
+          ${macos_launch_note}
+
+          The app is ad-hoc signed. If Gatekeeper reports the app as damaged or unverified, remove the quarantine flag with `xattr -cr /Applications/Ciyue.app` (or right-click the app and choose Open) after moving it to Applications.
+
+          | Artifact | Download |
+          | --- | --- |
+          | Disk image | [ciyue-macos.dmg](${RELEASE_ASSET_BASE}/ciyue-macos.dmg) |
+          | Portable bundle | [ciyue-macos.zip](${RELEASE_ASSET_BASE}/ciyue-macos.zip) |
+
+          ### Browser Extension (Chrome & Firefox)
+
+          | Browser | Artifact | Download |
+          | --- | --- | --- |
+          | Chrome / Chromium-based | Chrome Extension (ZIP) | [ciyue-extension-chrome.zip](${RELEASE_ASSET_BASE}/ciyue-extension-chrome.zip) |
+          | Firefox | Firefox Extension (ZIP) | [ciyue-extension-firefox.zip](${RELEASE_ASSET_BASE}/ciyue-extension-firefox.zip) |
+
+          EOF
+            cat RELEASE_NOTES.md
+          } > "$RUNNER_TEMP/RELEASE_NOTES.md"
+          mv "$RUNNER_TEMP/RELEASE_NOTES.md" RELEASE_NOTES.md
+
+      - uses: ncipollo/release-action@v1
+        with:
+          artifacts: "APK/ciyue-*-release.apk,APK-FULL/ciyue-*-full.apk,Windows/*,Linux/*,macOS/*,Flatpak/ciyue-x86_64.flatpak,Extension/*"
+          tag: ${{ github.ref_name }}
+          bodyFile: RELEASE_NOTES.md
+          generateReleaseNotes: false
+          allowUpdates: true
+          replacesArtifacts: true
+          prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') }}
+
+      - name: Verify published desktop artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          dart run desktop_updater:verify \
+            --release "$RUNNER_TEMP/desktop-updates/releases/${GITHUB_REF_NAME#v}/windows/release.json"
+          dart run desktop_updater:verify \
+            --release "$RUNNER_TEMP/desktop-updates/releases/${GITHUB_REF_NAME#v}/linux/release.json"
+
+      - name: Publish desktop update feed to GitHub Pages
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          feed_root="gh-pages/updates"
+          mkdir -p "$feed_root/releases/$version/windows" \
+            "$feed_root/releases/$version/linux"
+          cp "$RUNNER_TEMP/desktop-updates/app-archive.json" \
+            "$feed_root/app-archive.json"
+          cp "$RUNNER_TEMP/desktop-updates/releases/$version/windows/release.json" \
+            "$feed_root/releases/$version/windows/release.json"
+          cp "$RUNNER_TEMP/desktop-updates/releases/$version/linux/release.json" \
+            "$feed_root/releases/$version/linux/release.json"
+
+          git -C gh-pages config user.name "github-actions[bot]"
+          git -C gh-pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C gh-pages add updates
+          if git -C gh-pages diff --cached --quiet; then
+            echo "Desktop update feed is already up to date"
+          else
+            git -C gh-pages commit -m "chore: publish Ciyue desktop update feed"
+            git -C gh-pages push origin HEAD:gh-pages
+          fi
