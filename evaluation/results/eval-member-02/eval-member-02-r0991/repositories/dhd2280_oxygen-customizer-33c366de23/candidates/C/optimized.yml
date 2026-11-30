@@ -1,0 +1,209 @@
+name: Build Nightly APK
+
+on:
+  push:
+    branches: [ "beta" ]
+    paths:
+      - 'app/**'
+      - 'gradle/**'
+      - 'oos*'
+      - '*.gradle.kts'
+      - 'gradle.properties'
+      - 'gradlew'
+      - 'gradlew.bat'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  build:
+    name: Build Nightly APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/caches
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+
+      - name: Increase Gradle heap
+        run: |
+          mkdir -p ~/.gradle
+          echo "org.gradle.jvmargs=-Xmx6g -XX:+UseG1GC -Dfile.encoding=UTF-8" >> ~/.gradle/gradle.properties
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Get application version name
+        run: |
+          echo "VERSION_NAME=nightly-$(($(cat app/build.gradle.kts | grep versionCode | tr -s ' ' | cut -d " " -f 4 | tr -d '\r')))" >> $GITHUB_ENV
+          echo "VERSION_CODE=$(cat app/build.gradle.kts | grep versionCode | tr -s ' ' | cut -d " " -f 4 | tr -d '\r')" >> $GITHUB_ENV
+          echo "NIGHTLY_VERSION=nightly-$(($(cat app/build.gradle.kts | grep versionCode | tr -s ' ' | cut -d " " -f 4 | tr -d '\r'))) Dev (#${{github.run_number}})" >> $GITHUB_ENV
+
+      - name: Bump application version code
+        uses: chkfung/android-version-actions@v1.2.3
+        with:
+          gradlePath: app/build.gradle.kts
+          versionName: "${{ env.VERSION_NAME }} (#${{github.run_number}})"
+
+      - name: Write sign info
+        if: github.repository == 'DHD2280/Oxygen-Customizer'
+        run: |
+          if [ ! -z "${{ secrets.KEYSTORE }}" ]; then
+            echo storePassword='${{ secrets.KEYSTORE_PASSWORD }}' >> keystore.properties
+            echo keyAlias='${{ secrets.KEY_ALIAS }}' >> keystore.properties
+            echo keyPassword='${{ secrets.KEY_PASSWORD }}' >> keystore.properties
+            echo storeFile='${{ github.workspace }}/key.jks' >> keystore.properties
+            echo ${{ secrets.KEYSTORE }} | base64 --decode > ${{ github.workspace }}/key.jks
+          fi
+
+      - name: Build release with Gradle
+        if: github.repository == 'DHD2280/Oxygen-Customizer'
+        run: ./gradlew assembleRelease
+
+      - name: Build debug with Gradle
+        if: github.repository == 'DHD2280/Oxygen-Customizer'
+        run: ./gradlew assembleDebug
+
+      - name: Upload release Build Artifact
+        if: github.repository == 'DHD2280/Oxygen-Customizer'
+        uses: actions/upload-artifact@v4
+        with:
+          name: "Oxygen Customizer ${{ env.VERSION_NAME }} Dev (#${{github.run_number}})"
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload debug Build Artifact
+        if: github.repository == 'DHD2280/Oxygen-Customizer'
+        uses: actions/upload-artifact@v4
+        with:
+          name: "Oxygen Customizer ${{ env.VERSION_NAME }} Dev (#${{github.run_number}}) Debug"
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Restore last notified commit
+        uses: actions/cache/restore@v4
+        with:
+          path: .ci/last_notified_sha
+          key: telegram-last-sha-${{ github.run_id }}
+          restore-keys: telegram-last-sha-
+
+      - name: Get Commit Messages
+        id: get_commit_message
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "SKIP_BUILD=false" >> $GITHUB_ENV
+          
+          LAST_SHA=$(cat .ci/last_notified_sha 2>/dev/null || true)
+          
+          HEADERS=""
+          if [[ -n "$LAST_SHA" && "$LAST_SHA" != "${{ github.sha }}" ]]; then
+          HEADERS=$(gh api "repos/${{ github.repository }}/compare/$LAST_SHA...${{ github.sha }}" \
+           --jq '.commits[].commit.message | split("\n")[0]' || true)
+          fi
+          if [[ -z "$HEADERS" ]]; then
+          HEADERS=$(git log -1 --pretty=%B | head -n 1)
+          fi
+          
+          HEADERS=$(echo "$HEADERS" \
+          | sed -E 's/^Merge remote-tracking branch.*/Synced with the latest changes/' \
+          | sed -E 's|.*DHD2280/beta-localization$|Updated translations|' \
+          | sed -E 's/^[[:space:]]*CHANGELOG:[[:space:]]*//' \
+          | sed '/^[[:space:]]*$/d' \
+          | awk '!seen[$0]++')
+          
+          if [[ -z "$HEADERS" ]]; then
+            echo "No valid changelog found!"
+          HEADERS="No valid changelog found!"
+            echo "SKIP_BUILD=true" >> $GITHUB_ENV
+          fi
+          
+          if [[ $(echo "$HEADERS" | wc -l) -gt 1 ]]; then
+          CHANGELOG=$(printf '\n%s' "$(echo "$HEADERS" | sed 's/^/• /')")
+          else
+          CHANGELOG=" $HEADERS"
+          fi
+          CHANGELOG=$(printf '%s' "$CHANGELOG" | head -c 900)
+          
+          ESCAPED_MESSAGE=$(printf '%s' "$CHANGELOG" | jq -Rsa . | sed 's/^"\(.*\)"$/\1/' | sed "s/'//g")
+          echo "COMMIT_MESSAGE_HEADER=${ESCAPED_MESSAGE}" >> $GITHUB_ENV
+
+      - name: Clean Previous Release Folder
+        run: rm -rf releases && mkdir -p releases
+
+      # now everything fine, let's update nightly version
+      - name: Reset and checkout
+        run: |
+          git reset --hard
+          git clean -fdx
+
+      - name: Checkout nightly-versioning
+        uses: actions/checkout@v4
+        with:
+          ref: nightly-versioning
+          fetch-depth: 0
+
+      - name: Update latestNightly.json
+        run: |
+          sed -i "s/\"version\":.*/\"version\": \"$(sed 's/[\/&]/\\&/g' <<< "$NIGHTLY_VERSION")\",/" latestNightly.json
+          sed -i 's/"versionCode":.*/"versionCode": '${{env.VERSION_CODE}}',/' latestNightly.json
+          sed -i 's/"devBuild":.*/"devBuild": '${{github.run_number}}',/' latestNightly.json
+          sed -i 's/"actionRun":.*/"actionRun": '${{github.run_id}}',/' latestNightly.json
+
+      - name: Commit
+        uses: github-actions-x/commit@v2.9
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          push-branch: 'nightly-versioning'
+          commit-message: 'Update nightly version'
+          force-add: 'true'
+          files: latestNightly.json
+          name: GitHub
+          email: OxygenCustomizer@dhd.it
+
+
+      - name: Telegram File Message
+        if: github.repository == 'DHD2280/Oxygen-Customizer' && env.SKIP_BUILD != 'true'
+        env:
+          COMMIT_MESSAGE_HEADER: ${{ env.COMMIT_MESSAGE_HEADER }}
+        run: |
+          set -e
+          MSG=$(printf '%b' "New push to github!\n\`\`\`${COMMIT_MESSAGE_HEADER}\n\`\`\`\nNightly version: ${{ env.VERSION_NAME }} Dev (#${{ github.run_number }})\nSee commit detail [here](${{ github.event.head_commit.url }})")
+
+          curl -s -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_TK }}/sendMessage" \
+            --data-urlencode chat_id="${{ secrets.OC_NIGHTLY_BUILDS }}" \
+            --data-urlencode message_thread_id="${{ secrets.OC_NIGHTLY_BUILDS_THREAD }}" \
+            --data-urlencode text="$MSG" \
+            -d parse_mode=Markdown \
+            -d disable_web_page_preview=true \
+            -d reply_markup='{"inline_keyboard": [[{"text": "⬇️ Download (required login)","url": "https://github.com/DHD2280/Oxygen-Customizer/actions/runs/${{ github.run_id }}"}]]}'
+
+
+      - name: Remember notified commit
+        if: github.repository == 'DHD2280/Oxygen-Customizer' && env.SKIP_BUILD != 'true'
+        run: |
+          mkdir -p .ci
+          echo "${{ github.sha }}" > .ci/last_notified_sha
+
+      - name: Save last notified commit
+        if: github.repository == 'DHD2280/Oxygen-Customizer' && env.SKIP_BUILD != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ci/last_notified_sha
+          key: telegram-last-sha-${{ github.run_id }}
