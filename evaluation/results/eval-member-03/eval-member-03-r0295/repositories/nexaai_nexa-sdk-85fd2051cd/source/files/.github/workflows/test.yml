@@ -1,0 +1,104 @@
+name: Test
+
+# Top-level test entry point for the nightly main run, tag pushes and manual
+# reruns. Builds the SDK once, then fans out to _unit-test.yml (test-go,
+# test-python, test-sdk-ci) and _qdc-test.yml (test-sdk-qdc, full tier — the
+# linux leg, gpt-oss / MTP and CPU cells that PR check's smoke tier skips).
+#
+# Independent of release.yml: both fire on the same tag push as siblings —
+# failures here surface on the tag commit and never gate release.yml's
+# publish-* jobs.
+#
+# pr-check.yml calls _unit-test.yml / _qdc-test.yml directly so it can share
+# its own build-sdk artifact instead of triggering this workflow.
+
+on:
+  schedule:
+    - cron: "0 18 * * *"
+  push:
+    tags:
+      # Coarse glob; the `gate` job below applies a SemVer regex so alpha /
+      # dev / feature-branch v-tags don't trigger the full test matrix.
+      # Mirrors release.yml.
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: "Explicit version tag (passed to build-sdk on workflow_dispatch)."
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "push" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Tag $TAG is not a release / rc tag; skipping test.yml"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-sdk:
+    needs: [gate]
+    if: needs.gate.outputs.run == 'true'
+    uses: ./.github/workflows/_build-sdk.yml
+    secrets:
+      HEXAGON_HTP_CERT_PFX: ${{ secrets.HEXAGON_HTP_CERT_PFX }}
+    with:
+      upload_artifact: true
+      version_tag: ${{ inputs.version_tag || github.ref_name }}
+
+  test-go:
+    needs: [build-sdk]
+    if: ${{ !cancelled() && needs.build-sdk.result == 'success' }}
+    uses: ./.github/workflows/_unit-test.yml
+    with:
+      language: go
+      gate_on_changed_files: false
+
+  test-python:
+    needs: [build-sdk]
+    if: ${{ !cancelled() && needs.build-sdk.result == 'success' }}
+    uses: ./.github/workflows/_unit-test.yml
+    with:
+      language: python
+      gate_on_changed_files: false
+
+  test-sdk-ci:
+    needs: [build-sdk]
+    if: ${{ !cancelled() && needs.build-sdk.result == 'success' }}
+    uses: ./.github/workflows/_unit-test.yml
+    with:
+      language: sdk
+      # Linux disabled until the llama_cpp plugin can load without OpenCL.
+      platforms: '["windows-arm64"]'
+      gate_on_changed_files: false
+
+  test-sdk-qdc:
+    needs: [build-sdk]
+    if: ${{ !cancelled() && needs.build-sdk.result == 'success' }}
+    uses: ./.github/workflows/_qdc-test.yml
+    secrets:
+      QDC_API_KEY: ${{ secrets.QDC_API_KEY }}
+    with:
+      gate_on_changed_files: false
+      tier: full

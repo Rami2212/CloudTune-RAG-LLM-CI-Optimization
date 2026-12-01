@@ -1,0 +1,231 @@
+name: Release workflow
+run-name: Release workflow triggered from ${{ github.ref_name }} branch
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish-to-docker:
+        description: 'Publish to Docker'
+        required: false
+        type: boolean
+        default: true
+      publish-to-quay:
+        description: 'Publish to Quay'
+        required: false
+        type: boolean
+        default: true
+      publish-to-npm:
+        description: 'Publish NPM libraries'
+        required: false
+        type: boolean
+        default: true
+      publish-git-tag:
+        description: 'Publish Git Tag'
+        required: false
+        type: boolean
+        default: true
+      npm-tag:
+        description: 'NPM tag that libraries will be published with'
+        required: false
+        type: string
+        default: ''
+      dry-run-release:
+        description: 'Enable dry-run'
+        required: false
+        type: boolean
+        default: true
+  push:
+    branches:
+      - master
+      - develop
+
+permissions:
+  id-token: write  # Required for OIDC
+  contents: read
+
+env:
+  BASE_URL: ${{ secrets.PIPELINE_ENV_URL }}
+  ADMIN_EMAIL: ${{ secrets.PIPELINE_ADMIN_USERNAME }}
+  ADMIN_PASSWORD: ${{ secrets.PIPELINE_ADMIN_PASSWORD }}
+  PLAYWRIGHT_E2E_HOST: ${{ secrets.PLAYWRIGHT_E2E_HOST }}
+
+jobs:
+  lint:
+    if: github.event_name == 'workflow_dispatch'
+    name: 'lint'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm affected:lint --base=origin/develop
+      - run: pnpm stylelint
+
+  unit-tests:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [lint]
+    name: "Unit tests: ${{ matrix.unit-tests.name }}"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        unit-tests:
+          - name: "aca-content"
+          - name: "aca-shared"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/before-install
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm affected:test --browsers=ChromeHeadless --watch=false $TEST_OPTS --base=origin/develop
+
+  publish-docker-registry:
+    if: ${{ always() }}
+    needs: [lint, unit-tests]
+    name: "Publish to Quay"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check previous jobs status
+        if: ${{ inputs.publish-to-quay == 'false' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          npm_tag: ${{ inputs.npm-tag }}
+
+      - name: Get Tag
+        uses: ./.github/actions/get-image-tag
+        with:
+          branch_name: ${{ env.BRANCH_NAME }}
+
+      - name: publish
+        uses: ./.github/actions/publish-image
+        with:
+          registry: quay.io
+          tag_version: ${{ env.TAG_VERSION }}
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+          dry-run: ${{ inputs.dry-run-release }}
+
+  publish-to-dockerhub:
+    if: ${{ always() }}
+    needs: [lint, unit-tests]
+    name: "Publish to Dockerhub"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check previous jobs status
+        if: ${{ inputs.publish-to-docker == 'false' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          npm_tag: ${{ inputs.npm-tag }}
+
+      - name: Get Tag
+        uses: ./.github/actions/get-image-tag
+        with:
+          branch_name: ${{ env.BRANCH_NAME }}
+
+      - name: publish
+        uses: ./.github/actions/publish-image
+        with:
+          registry: docker.io
+          tag_version: ${{ env.TAG_VERSION }}
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+          dry-run: ${{ inputs.dry-run-release }}
+
+  publish-git-tag:
+    if: ${{ always() }}
+    needs: [lint, unit-tests]
+    name: "Publish Git Tag"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check previous jobs status
+        if: ${{ inputs.publish-git-tag == 'false' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          npm_tag: ${{ inputs.npm-tag }}
+      - uses: Alfresco/alfresco-build-tools/.github/actions/configure-git-author@482401ef42e6503cfa54d5873f1a768a0ecb3e0e #v19.11.0
+        with:
+          username: ${{ vars.BOT_GITHUB_USERNAME }}
+          email: ${{ vars.BOT_GITHUB_EMAIL }}
+          global: true
+      - name: publish
+        uses: ./.github/actions/git-tag
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          branch_name: ${{ env.BRANCH_NAME }}
+          dry-run: ${{ inputs.dry-run-release }}
+
+  publish-libs:
+    if: ${{ always() }}
+    needs: [lint, unit-tests]
+    name: "Publish libs to NPM and GitHub registry"
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # Required for OIDC
+      contents: read
+      packages: write
+    steps:
+      - name: Check previous jobs status
+        if: ${{ inputs.publish-to-npm == 'false' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - uses: ./.github/actions/setup
+        with:
+          npm_tag: ${{ inputs.npm-tag }}
+
+      - name: publish
+        uses: ./.github/actions/publish-libs
+        with:
+          branch_name: ${{ env.BRANCH_NAME }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          npm_tag: ${{ env.TAG_NPM }}
+          dry-run: ${{ inputs.dry-run-release }}
+
+  push-translation-keys-to-crowdin:
+    name: Push translations keys to Crowdin
+    if: ${{ github.ref == 'refs/heads/develop' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Push Source Files to Crowdin
+        uses: crowdin/github-action@959dc74ac104447731cba99a016f85d0ae719788 # v3.5.0
+        with:
+          upload_sources: true
+          upload_sources_args: --delete-obsolete
+        env:
+          CROWDIN_TOKEN: ${{ secrets.CROWDIN_TRANSLATIONS_TOKEN }}

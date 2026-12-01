@@ -1,0 +1,2419 @@
+# Implements "Tier 1 - Pull Request / Push Coverage" from
+# doc/internal/continuous_integration.md.
+#
+# The matrix is an explicit list of tuples rather than a cross product with
+# exclusions, because Tier 1 "need not be exhaustive in [its] combinations".
+# The coverage rules it is built to satisfy are recorded at the bottom of this
+# file so a reviewer can audit the list against the document.
+
+name: Tier 1 Build and Test
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'doc/**'
+      - '**/*.md'
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'doc/**'
+      - '**/*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # Basic unit tests per doc/internal/continuous_integration.md. Every job runs
+  # each of these that its build produced. Extended unit tests are added per
+  # job via matrix.extra_tests, in the configurations that satisfy their
+  # requirement.
+  UNIT_TESTS: >-
+    test_spdm_requester
+    test_spdm_responder
+    test_spdm_crypt
+    test_spdm_secured_message
+    test_spdm_transport
+    test_spdm_common
+    test_crypt
+
+  # Applied to every job.
+  #   CHECK_MACRO      enforces include/internal/libspdm_macro_check.h at
+  #                    compile time, so an illegal configuration fails loudly
+  #                    instead of building something subtly wrong.
+  #   ASSERT_CONFIG=3  makes a failing assert exit rather than deadloop.
+  BASE_CFLAGS: -DLIBSPDM_CHECK_MACRO=1 -DLIBSPDM_DEBUG_LIBSPDM_ASSERT_CONFIG=3
+
+  # git has no transfer timeout, so a connection that stalls leaves a clone or
+  # fetch waiting until the job times out. Abort any git transfer that stays
+  # below 1000 bytes per second for 60 seconds instead, so that it is retried.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
+jobs:
+  # posix, windows-msvc, mingw and sanitizers repeat most of their steps. That
+  # is deliberate. The alternative is one job family whose platform-specific
+  # steps are selected with `if:`, and GitHub has no way to hide work it skips
+  # (https://github.com/orgs/community/discussions/18001).
+  posix:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64-gcc-mbedtls-debug
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+
+          - name: linux-x64-clang-openssl-release
+            os: ubuntu-latest
+            arch: x64
+            toolchain: CLANG
+            crypto: openssl
+            target: Release
+
+          - name: linux-aarch64-gcc-mbedtls-debug
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+
+          - name: macos-aarch64-clang-openssl-release
+            os: macos-latest
+            arch: aarch64
+            toolchain: CLANG
+            crypto: openssl
+            target: Release
+
+          # With LTO, GCC reports late warnings such as -Wmaybe-uninitialized
+          # only at the link, where libspdm passes no warning options. Fat LTO
+          # objects make GCC report them when compiling, under -Werror.
+          - name: linux-x64-gcc-openssl-release
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: openssl
+            target: Release
+            cflags: -ffat-lto-objects
+
+          - name: linux-x64-clang-mbedtls-debug
+            os: ubuntu-latest
+            arch: x64
+            toolchain: CLANG
+            crypto: mbedtls
+            target: Debug
+
+          # macOS builds OpenSSL as darwin64-arm64 and Linux as linux-aarch64,
+          # which are different assembly. macos-aarch64-clang-openssl-release
+          # technically satisfies aarch64 x OpenSSL, but it does not exercise
+          # the Linux arm64 OpenSSL code; this job does.
+          - name: linux-aarch64-gcc-openssl-release
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            toolchain: GCC
+            crypto: openssl
+            target: Release
+
+          # Also replays the fuzzing seeds; see fuzz-libfuzzer-mbedtls-debug.
+          - name: linux-x64-gcc-openssl-debug
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: openssl
+            target: Debug
+            seeds: 'true'
+
+          - name: linux-aarch64-clang-openssl-debug
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            toolchain: CLANG
+            crypto: openssl
+            target: Debug
+
+          - name: macos-aarch64-clang-mbedtls-debug
+            os: macos-latest
+            arch: aarch64
+            toolchain: CLANG
+            crypto: mbedtls
+            target: Debug
+
+          - name: linux-x64-gcc-mbedtls-release
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Release
+            # See linux-x64-gcc-openssl-release.
+            cflags: -ffat-lto-objects
+
+          - name: linux-x64-clang-mbedtls-release
+            os: ubuntu-latest
+            arch: x64
+            toolchain: CLANG
+            crypto: mbedtls
+            target: Release
+
+          - name: linux-x64-clang-openssl-debug
+            os: ubuntu-latest
+            arch: x64
+            toolchain: CLANG
+            crypto: openssl
+            target: Debug
+
+          # macos-latest is Apple Silicon, so x64 Darwin needs a named Intel
+          # runner. It is pinned to the macOS version that macos-latest
+          # currently resolves to, so that architecture is the only difference
+          # from the aarch64 jobs.
+          - name: macos-x64-clang-openssl-release
+            os: macos-26-intel
+            arch: x64
+            toolchain: CLANG
+            crypto: openssl
+            target: Release
+
+          # Windows builds ia32 with MSVC and clang-cl only, so this is the one
+          # 32-bit build that GCC's warnings see. It is built and run on x64,
+          # with the -m32 that the toolchain file adds, on the image where Tier
+          # 2 runs the same build every day.
+          - name: linux-ia32-gcc-mbedtls-debug
+            os: ubuntu-24.04
+            arch: ia32
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+
+          # == Configuration sweep ============================================
+          # Coarse macros, swept on the reference platform unless the macro's
+          # domain depends on the cryptography backend.
+
+          - name: config-fips
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+            cflags: -DLIBSPDM_FIPS_MODE=1
+            extra_tests: test_spdm_fips
+
+          # Mbed TLS pins EdDSA and the PQC algorithms to 0, so their FIPS
+          # self-tests run only against OpenSSL.
+          - name: config-fips-openssl
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: openssl
+            target: Debug
+            cflags: -DLIBSPDM_FIPS_MODE=1
+            extra_tests: test_spdm_fips
+
+          - name: config-respond-if-ready-off
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+            cflags: -DLIBSPDM_RESPOND_IF_READY_SUPPORT=0
+
+          - name: config-msg-log-off
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+            cflags: -DLIBSPDM_ENABLE_MSG_LOG=0
+
+          - name: config-record-transcript
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+            cflags: -DLIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT=1
+
+          # Keeps CERT/CHAL/MEAS/KEY_EX, drops the optional capabilities.
+          # EVENT_RECIPIENT_SUPPORT must go off with ENCAP_CAP or the macro
+          # check rejects the configuration.
+          - name: config-minimal-caps
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+            cflags: >-
+              -DLIBSPDM_ENABLE_CAPABILITY_PSK_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_HBEAT_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_MUT_AUTH_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_ENCAP_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_CSR_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_SET_CERT_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_CHUNK_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_MEL_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_EVENT_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_SET_KEY_PAIR_INFO_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_ENDPOINT_INFO_CAP=0
+              -DLIBSPDM_EVENT_RECIPIENT_SUPPORT=0
+              -DLIBSPDM_SEND_GET_ENDPOINT_INFO_SUPPORT=0
+
+          # Every toggle in spdm_lib_config.h off: the smallest legal library,
+          # and the only build without secured sessions. With CERT/CHAL/KEY_EX
+          # off the macro check also requires the signing and key exchange
+          # algorithms off, and Mbed TLS already pins EdDSA, SM2, SM3, SM4 and
+          # the PQC algorithms to 0. Two stay on: SHA-256, because
+          # LIBSPDM_MAX_HASH_SIZE is undefined with no hash algorithm; and
+          # CHECK_MACRO, from BASE_CFLAGS. The unit tests assume a signing or
+          # key exchange algorithm, so only the library is built.
+          - name: config-all-off
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+            cflags: >-
+              -DLIBSPDM_ENABLE_CAPABILITY_CERT_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_CHAL_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_MEAS_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_KEY_EX_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_PSK_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_HBEAT_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_MUT_AUTH_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_ENCAP_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_CSR_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_SET_CERT_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_CHUNK_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_MEL_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_EVENT_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_SET_KEY_PAIR_INFO_CAP=0
+              -DLIBSPDM_ENABLE_CAPABILITY_ENDPOINT_INFO_CAP=0
+              -DLIBSPDM_SEND_GET_CERTIFICATE_SUPPORT=0
+              -DLIBSPDM_CERT_PARSE_SUPPORT=0
+              -DLIBSPDM_SEND_CHALLENGE_SUPPORT=0
+              -DLIBSPDM_EVENT_RECIPIENT_SUPPORT=0
+              -DLIBSPDM_SEND_GET_ENDPOINT_INFO_SUPPORT=0
+              -DLIBSPDM_ENABLE_VENDOR_DEFINED_MESSAGES=0
+              -DLIBSPDM_RESPOND_IF_READY_SUPPORT=0
+              -DLIBSPDM_FIPS_MODE=0
+              -DLIBSPDM_DEBUG_ENABLE=0
+              -DLIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT=0
+              -DLIBSPDM_ENABLE_MSG_LOG=0
+              -DLIBSPDM_CHECK_SPDM_CONTEXT=0
+              -DLIBSPDM_RSA_SSA_2048_SUPPORT=0 -DLIBSPDM_RSA_SSA_3072_SUPPORT=0 -DLIBSPDM_RSA_SSA_4096_SUPPORT=0
+              -DLIBSPDM_RSA_PSS_2048_SUPPORT=0 -DLIBSPDM_RSA_PSS_3072_SUPPORT=0 -DLIBSPDM_RSA_PSS_4096_SUPPORT=0
+              -DLIBSPDM_ECDSA_P256_SUPPORT=0 -DLIBSPDM_ECDSA_P384_SUPPORT=0 -DLIBSPDM_ECDSA_P521_SUPPORT=0
+              -DLIBSPDM_FFDHE_2048_SUPPORT=0 -DLIBSPDM_FFDHE_3072_SUPPORT=0 -DLIBSPDM_FFDHE_4096_SUPPORT=0
+              -DLIBSPDM_ECDHE_P256_SUPPORT=0 -DLIBSPDM_ECDHE_P384_SUPPORT=0 -DLIBSPDM_ECDHE_P521_SUPPORT=0
+              -DLIBSPDM_AEAD_AES_128_GCM_SUPPORT=0 -DLIBSPDM_AEAD_AES_256_GCM_SUPPORT=0
+              -DLIBSPDM_AEAD_CHACHA20_POLY1305_SUPPORT=0
+              -DLIBSPDM_SHA384_SUPPORT=0 -DLIBSPDM_SHA512_SUPPORT=0
+              -DLIBSPDM_SHA3_256_SUPPORT=0 -DLIBSPDM_SHA3_384_SUPPORT=0 -DLIBSPDM_SHA3_512_SUPPORT=0
+            cmake_extra: -DDISABLE_TESTS=1
+            expect_tests: 'false'
+
+          # The two escape hatches an endpoint without a reliable clock or a
+          # full extension parser relies on. Both relax a certificate check,
+          # neither interacts with the other, so one job covers both.
+          - name: config-x509-relaxed
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+            cmake_extra: -DX509_IGNORE_TIME=ON -DX509_IGNORE_CRITICAL=ON
+
+          - name: config-shared-lib
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+            cmake_extra: -DBUILD_LINUX_SHARED_LIB=ON
+
+          # Mbed TLS pins all 18 PQC macros to 0, so this configuration is
+          # inert there and must run against OpenSSL.
+          - name: config-classical-crypto
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: openssl
+            target: Debug
+            cflags: >-
+              -DLIBSPDM_ML_DSA_44_SUPPORT=0 -DLIBSPDM_ML_DSA_65_SUPPORT=0 -DLIBSPDM_ML_DSA_87_SUPPORT=0
+              -DLIBSPDM_SLH_DSA_SHA2_128S_SUPPORT=0 -DLIBSPDM_SLH_DSA_SHAKE_128S_SUPPORT=0
+              -DLIBSPDM_SLH_DSA_SHA2_128F_SUPPORT=0 -DLIBSPDM_SLH_DSA_SHAKE_128F_SUPPORT=0
+              -DLIBSPDM_SLH_DSA_SHA2_192S_SUPPORT=0 -DLIBSPDM_SLH_DSA_SHAKE_192S_SUPPORT=0
+              -DLIBSPDM_SLH_DSA_SHA2_192F_SUPPORT=0 -DLIBSPDM_SLH_DSA_SHAKE_192F_SUPPORT=0
+              -DLIBSPDM_SLH_DSA_SHA2_256S_SUPPORT=0 -DLIBSPDM_SLH_DSA_SHAKE_256S_SUPPORT=0
+              -DLIBSPDM_SLH_DSA_SHA2_256F_SUPPORT=0 -DLIBSPDM_SLH_DSA_SHAKE_256F_SUPPORT=0
+              -DLIBSPDM_ML_KEM_512_SUPPORT=0 -DLIBSPDM_ML_KEM_768_SUPPORT=0 -DLIBSPDM_ML_KEM_1024_SUPPORT=0
+
+          # ENABLE_BINARY_BUILD links an OpenSSL that is built outside libspdm,
+          # here from the same submodule by "Build OpenSSL binaries". libspdm
+          # supports binary builds only with OpenSSL. The shared libraries are
+          # the other consumer of the given OpenSSL libraries, so they are
+          # built too.
+          - name: config-binary-build
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: openssl
+            target: Debug
+            openssl_binary: 'true'
+            cmake_extra: -DBUILD_LINUX_SHARED_LIB=ON
+
+          # == Fuzzing seed replay ============================================
+          # unit_test/fuzzing/run_initial_seed.sh runs the fuzzing harnesses on
+          # their seeds. With LIBFUZZER, CMake builds only the harnesses, and
+          # compiles everything it builds, Mbed TLS included, with
+          # AddressSanitizer. OpenSSL is built outside that, so
+          # linux-x64-gcc-openssl-debug replays the seeds against OpenSSL.
+
+          - name: fuzz-libfuzzer-mbedtls-debug
+            os: ubuntu-latest
+            arch: x64
+            toolchain: LIBFUZZER
+            crypto: mbedtls
+            target: Debug
+            expect_tests: 'false'
+            seeds: 'true'
+
+          # == Pass/fail signal for a build that produces no tests ============
+
+          - name: config-disable-tests
+            os: ubuntu-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Debug
+            cmake_extra: -DDISABLE_TESTS=1
+            expect_tests: 'false'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # The submodules are fetched in a later step so that cmocka can be served
+          # from the cache. A fetch failure inside this step aborts the job before
+          # any cache is consulted, which is what makes cmocka's host a source of
+          # unrelated test failures.
+          submodules: false
+          # Nothing after this step needs to talk to the remote, and the jobs
+          # run build scripts from the pull request's own tree.
+          persist-credentials: false
+
+      # cmocka is the only submodule not hosted on github.com, and gitlab.com is
+      # reachable less reliably from the runners. Its source does not vary by
+      # configuration, so a single entry keyed on the pinned revision serves every
+      # matrix entry, and gitlab.com is contacted only when that pin moves.
+      - name: cmocka revision
+        id: cmocka
+        shell: bash
+        run: |
+          echo "sha=$(git ls-tree HEAD unit_test/cmockalib/cmocka | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cmocka
+        id: cmocka-cache
+        uses: actions/cache@v6
+        with:
+          path: unit_test/cmockalib/cmocka
+          key: cmocka-${{ steps.cmocka.outputs.sha }}
+
+      - name: Fetch submodules
+        shell: bash
+        run: |
+          # Retry rather than fail the job on a transient fetch error. A cache hit
+          # means cmocka is already present, so it is not fetched at all.
+          fetch() {
+            local path=$1
+            shift
+            for attempt in 1 2 3; do
+              if git submodule update --init "$@" "$path"; then
+                return 0
+              fi
+              echo "fetch of $path failed, attempt $attempt"
+              sleep $((attempt * 15))
+            done
+            return 1
+          }
+
+          if [ "${{ steps.cmocka-cache.outputs.cache-hit }}" != "true" ]; then
+            fetch unit_test/cmockalib/cmocka --recursive
+          else
+            # The cached .git file points into .git/modules, which this
+            # checkout does not have, and git submodule commands fail on it.
+            rm -f unit_test/cmockalib/cmocka/.git
+          fi
+          # libspdm builds Mbed TLS and OpenSSL from the pinned commits' sources
+          # alone, so neither their history nor their own submodules are fetched.
+          fetch os_stub/mbedtlslib/mbedtls --depth 1
+          if [ "${{ matrix.crypto }}" = "openssl" ]; then
+            fetch os_stub/openssllib/openssl --depth 1
+          fi
+      # OpenSSL is an ExternalProject with its own CFLAGS, so no LIBSPDM_*
+      # macro reaches it: one entry serves every configuration on a given
+      # platform. Measured at ~100 MB on POSIX and ~344 MB on Windows, so
+      # caching the tree wholesale is affordable and avoids maintaining a
+      # list of which paths have consumers -- the Windows DLL lives in the
+      # build tree, not the install tree, which such a list would miss.
+      - name: OpenSSL revision
+        id: ossl
+        shell: bash
+        run: |
+          echo "sha=$(git -C os_stub/openssllib/openssl rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      # The OpenSSL revision precedes the runner image in the key so that
+      # restore-keys can fall back to the same revision's tree from an older
+      # image, rather than rebuilding whenever an image rollout lands. The
+      # fallback therefore reuses objects from the older image's compiler
+      # until the revision changes. Because the prefix pins the revision,
+      # stamps from one revision are never paired with a tree from another.
+      # The key omits TARGET and the macros because neither changes what
+      # OpenSSL builds.
+      - name: Cache OpenSSL build
+        if: matrix.crypto == 'openssl' && matrix.openssl_binary != 'true'
+        uses: actions/cache@v6
+        with:
+          path: build/os_stub/openssllib
+          key: openssl-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ steps.ossl.outputs.sha }}-${{ steps.ossl.outputs.image }}
+          restore-keys: |
+            openssl-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ steps.ossl.outputs.sha }}-
+
+      # A binary build does not build the ExternalProject above. Its OpenSSL is
+      # installed into a prefix that, like that tree, depends only on the
+      # OpenSSL revision and the runner, so it is cached the same way.
+      - name: Cache OpenSSL binaries
+        if: matrix.openssl_binary == 'true'
+        uses: actions/cache@v6
+        with:
+          path: openssl-binary
+          key: openssl-binary-${{ matrix.os }}-${{ matrix.arch }}-${{ steps.ossl.outputs.sha }}-${{ steps.ossl.outputs.image }}
+          restore-keys: |
+            openssl-binary-${{ matrix.os }}-${{ matrix.arch }}-${{ steps.ossl.outputs.sha }}-
+
+      # The commands are written to a script so that the reproducer runs exactly
+      # what this step ran.
+      - name: Build OpenSSL binaries
+        if: matrix.openssl_binary == 'true'
+        shell: bash
+        run: |
+          cat > build_openssl_binary.sh <<'OPENSSL'
+          # The prefix is not on the linker's search path, so only the libraries
+          # given to CMake can satisfy the link.
+          export OPENSSL_BINARY="$PWD/openssl-binary"
+          if [ ! -e "$OPENSSL_BINARY/lib/libcrypto.so" ]; then
+            mkdir -p build-openssl-binary
+            (cd build-openssl-binary &&
+              ../os_stub/openssllib/openssl/Configure shared no-tests no-docs \
+                --prefix="$OPENSSL_BINARY" --libdir=lib &&
+              make -j"$(getconf _NPROCESSORS_ONLN)" build_libs &&
+              make install_dev)
+          fi
+          OPENSSL
+          . ./build_openssl_binary.sh
+          echo "OPENSSL_BINARY=$OPENSSL_BINARY" >> "$GITHUB_ENV"
+
+      - name: Configure
+        shell: bash
+        env:
+          CFLAGS: ${{ env.BASE_CFLAGS }} ${{ matrix.cflags }}
+        run: |
+          # A stalled mirror can outlast apt-get's own timeouts, so each attempt
+          # is bounded, and a failed one is retried. The retries skip the Azure
+          # mirror, since apt keeps a slow mirror for as long as data arrives.
+          apt_install() {
+            for attempt in 1 2 3; do
+              if sudo timeout -k 10 300 apt-get update &&
+                 sudo timeout -k 10 300 apt-get install --no-install-recommends -y "$@"; then
+                return 0
+              fi
+              echo "apt-get install $* failed, attempt $attempt"
+              if [ -f /etc/apt/apt-mirrors.txt ]; then
+                sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
+              fi
+              sleep $((attempt * 15))
+            done
+            return 1
+          }
+
+          # The CLANG and LIBFUZZER toolchains archive static libraries with
+          # llvm-ar, which is not present on the stock Linux image. The same
+          # package provides llvm-symbolizer, which AddressSanitizer needs for
+          # function names. Nor is the 32-bit C library that -m32 links with.
+          packages=()
+          if { [ "${{ matrix.toolchain }}" = "CLANG" ] || [ "${{ matrix.toolchain }}" = "LIBFUZZER" ]; } &&
+             [ "${{ runner.os }}" = "Linux" ]; then
+            packages+=(llvm)
+          fi
+          if [ "${{ matrix.arch }}" = "ia32" ] && [ "${{ runner.os }}" = "Linux" ]; then
+            packages+=(gcc-multilib)
+          fi
+          if [ ${#packages[@]} -gt 0 ]; then
+            apt_install "${packages[@]}"
+          fi
+
+          # A binary build takes the OpenSSL libraries as paths, and their
+          # headers from the include path, ahead of any OpenSSL on the image.
+          binary=()
+          if [ "${{ matrix.openssl_binary }}" = "true" ]; then
+            CFLAGS="$CFLAGS -I$OPENSSL_BINARY/include"
+            binary=(-DENABLE_BINARY_BUILD=1
+                    "-DCOMPILED_LIBCRYPTO_PATH=$OPENSSL_BINARY/lib/libcrypto.so"
+                    "-DCOMPILED_LIBSSL_PATH=$OPENSSL_BINARY/lib/libssl.so")
+          fi
+
+          cmake -B build \
+            -DARCH=${{ matrix.arch }} \
+            -DTOOLCHAIN=${{ matrix.toolchain }} \
+            -DTARGET=${{ matrix.target }} \
+            -DCRYPTO=${{ matrix.crypto }} \
+            ${{ matrix.cmake_extra }} \
+            "${binary[@]}"
+
+      - name: Build
+        shell: bash
+        run: |
+          # Discover the core count rather than assuming it, so the build keeps
+          # pace if runner specs change. A bare `--parallel` means an unbounded
+          # -j, which exhausts the smaller runners.
+          jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 2)
+          echo "Building with --parallel $jobs"
+
+          # copy_sample_key stages certificates into build/bin, which only
+          # exists when unit tests or fuzzing harnesses are built. copy_seed
+          # stages the seeds and run_initial_seed.sh there.
+          if [ "${{ matrix.expect_tests }}" != "false" ] || [ "${{ matrix.seeds }}" = "true" ]; then
+            cmake --build build --target copy_sample_key
+          fi
+          if [ "${{ matrix.seeds }}" = "true" ]; then
+            cmake --build build --target copy_seed
+          fi
+          cmake --build build --parallel "$jobs"
+
+      # Implements "For any configuration, run all basic unit tests", plus any
+      # extended unit test whose requirement this configuration satisfies.
+      # Each test is bounded so a hang fails the job instead of stalling it.
+      # One step per test, so the Actions UI shows a separate pass/fail entry
+      # for each. A single looping step buries later tests below the log
+      # viewer's truncation point. The shared runner keeps the binary lookup
+      # and the timeout guard in one place rather than in six copies.
+      - name: Prepare test runner
+        if: matrix.expect_tests != 'false' || matrix.seeds == 'true'
+        shell: bash
+        run: |
+          cat > run_test.sh <<'RUNNER'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          t="$1"
+
+          exe=""
+          if [ -x "build/bin/$t" ]; then
+            exe="$t"
+          elif [ -x "build/bin/$t.exe" ]; then
+            exe="$t.exe"
+          fi
+
+          # Basic unit tests require no additional configuration, so a missing
+          # one means coverage was lost rather than legitimately skipped.
+          if [ -z "$exe" ]; then
+            echo "::error::$t was not built"
+            echo "- \`$t\`: **not built**" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 1
+          fi
+
+          # macOS has no GNU timeout; fall back to gtimeout, then to perl.
+          if command -v timeout >/dev/null 2>&1; then
+            ( cd build/bin && timeout 600 "./$exe" )
+          elif command -v gtimeout >/dev/null 2>&1; then
+            ( cd build/bin && gtimeout 600 "./$exe" )
+          else
+            ( cd build/bin && perl -e 'alarm shift; exec @ARGV' 600 "./$exe" )
+          fi
+          rc=$?
+
+          if [ "$rc" -eq 0 ]; then
+            echo "- \`$t\`: pass" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          else
+            echo "- \`$t\`: **FAIL** (exit $rc)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            echo "::error::$t failed with exit $rc"
+          fi
+          exit $rc
+          RUNNER
+          chmod +x run_test.sh
+          echo "### ${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test Requester
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_requester
+
+      - name: Test Responder
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_responder
+
+      - name: Test Common
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_common
+
+      - name: Test SPDM Crypt
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_crypt
+
+      - name: Test Crypt
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_crypt
+
+      - name: Test Secured Message
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_secured_message
+
+      - name: Test Transport
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_transport
+
+      # Extended unit test: runs only where its requirement is satisfied.
+      - name: Test FIPS
+        if: contains(matrix.extra_tests, 'test_spdm_fips')
+        shell: bash
+        run: ./run_test.sh test_spdm_fips
+
+      # unit_test/fuzzing/run_initial_seed.sh runs each harness it lists on that
+      # harness's seeds and fails if any of them fails. The runner bounds the
+      # whole replay, as it does each unit test.
+      - name: Replay fuzzing seeds
+        if: matrix.seeds == 'true'
+        shell: bash
+        run: ./run_test.sh run_initial_seed.sh
+
+      # DISABLE_TESTS gates 87 test subdirectories, so this checks that nothing
+      # test-shaped was produced, and that libraries still were -- otherwise an
+      # empty build tree would satisfy the check vacuously. It keys on
+      # DISABLE_TESTS rather than expect_tests because a LIBFUZZER build has
+      # no unit tests either, but does build the fuzzing harnesses.
+      - name: Verify no tests were built
+        if: contains(matrix.cmake_extra, '-DDISABLE_TESTS=1')
+        shell: bash
+        run: |
+          # build/bin does not exist when tests are disabled. Redirecting find's
+          # stderr hides the message but not its exit status, which pipefail
+          # propagates and set -e turns into a silent step failure, so test for
+          # the directory instead of relying on 2>/dev/null.
+          if [ -d build/bin ]; then
+            stray=$(find build/bin -maxdepth 1 -name 'test_*' | wc -l)
+          else
+            stray=0
+          fi
+          if [ -d build ]; then
+            libs=$(find build -type f \( -name '*.a' -o -name '*.lib' \) | wc -l)
+          else
+            libs=0
+          fi
+          echo "DISABLE_TESTS check: $stray test artifacts under build/bin, $libs libraries built"
+          {
+            echo "### ${{ matrix.name }}"
+            echo ""
+            echo "DISABLE_TESTS: $stray test artifacts, $libs libraries"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$stray" -ne 0 ]; then
+            echo "::error::DISABLE_TESTS was set but build/bin holds $stray test artifacts"
+            exit 1
+          fi
+          if [ "$libs" -eq 0 ]; then
+            echo "::error::DISABLE_TESTS build produced no libraries; the check would pass vacuously"
+            exit 1
+          fi
+      # Reproducer, generated from the job's own variables so that it cannot
+      # drift from what actually ran. The script restores the source tree but
+      # not the toolchain, so the compiler identity is recorded in the header:
+      # identical source can produce different diagnostics on different
+      # compiler versions.
+      - name: Generate reproducer
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p repro
+
+          # A failed configure leaves no build tree, and this step runs on
+          # always(). "ls ... | head" exits non-zero there, which pipefail and
+          # set -e turn into a silent step failure, losing the reproducer in
+          # exactly the case that most needs one.
+          ccfile=""
+          if [ -d build/CMakeFiles ]; then
+            ccfile=$(find build/CMakeFiles -name CMakeCCompiler.cmake -print -quit)
+          fi
+          cid=$(sed -n 's/^set(CMAKE_C_COMPILER_ID "\(.*\)")/\1/p' "$ccfile" 2>/dev/null || true)
+          cver=$(sed -n 's/^set(CMAKE_C_COMPILER_VERSION "\(.*\)")/\1/p' "$ccfile" 2>/dev/null || true)
+          compiler="${cid:-unknown} ${cver:-unknown}"
+          image="${ImageOS:-unknown} ${ImageVersion:-unknown}"
+
+          # The image label identifies the runner build, not what is actually
+          # underneath it. Record the distro and kernel too, so a reader can
+          # tell how far their machine differs from the one that failed.
+          if [ -r /etc/os-release ]; then
+            osname=$(grep -m1 '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '"' || true)
+          elif command -v sw_vers >/dev/null 2>&1; then
+            osname="$(sw_vers -productName) $(sw_vers -productVersion)"
+          else
+            osname=$(cmd //c ver 2>/dev/null | tr -d '[:cntrl:]' | grep -m1 Windows || true)
+          fi
+          kernel=$(uname -srm 2>/dev/null)
+          url="${{ github.server_url }}/${{ github.repository }}"
+          run_url="$url/actions/runs/${{ github.run_id }}"
+
+          # On a pull_request event github.sha is the ephemeral merge commit
+          # under refs/pull/N/merge, which a plain clone does not fetch. Fetch
+          # that ref explicitly so the script checks out what CI actually built.
+          pr="${{ github.event.pull_request.number }}"
+          if [ -n "$pr" ]; then
+            fetch_ref="git fetch origin refs/pull/$pr/merge"
+            checkout_ref="git checkout FETCH_HEAD"
+          else
+            fetch_ref=""
+            checkout_ref="git checkout ${{ github.sha }}"
+          fi
+
+          # Informational: the checkout above already pins these, but recording
+          # them lets a reader verify the tree is what the job built.
+          pins=$(git submodule status 2>/dev/null | awk '{print $2" "$1}' || true)
+
+          header="Reproduces: ${{ matrix.name }}
+          Run:        $run_url
+          Runner:     ${{ matrix.os }} (image $image)
+          OS:         ${osname:-unknown}
+          Kernel:     ${kernel:-unknown}
+          Compiler:   $compiler
+          NOTE: this restores the source tree, not the toolchain. If the local
+                compiler differs from the one above, a non-reproduction is
+                inconclusive rather than a refutation."
+
+          if [ "${{ runner.os }}" = "Windows" ] && [ -z "${{ matrix.shell }}" ]; then
+            f=repro/repro.bat
+            { echo "@echo off"
+              echo "$header" | sed 's/^/REM /'
+              echo "REM Run from a Visual Studio Developer Command Prompt for ${{ matrix.msvc_arch }}."
+              echo
+              echo "git clone $url.git libspdm-repro || exit /b 1"
+              echo "cd libspdm-repro || exit /b 1"
+              if [ -n "$fetch_ref" ]; then echo "$fetch_ref || exit /b 1"; fi
+              echo "$checkout_ref || exit /b 1"
+              echo "git submodule update --init --depth 1 unit_test/cmockalib/cmocka os_stub/mbedtlslib/mbedtls || exit /b 1"
+              if [ "${{ matrix.crypto }}" = "openssl" ]; then
+                echo "git submodule update --init --depth 1 os_stub/openssllib/openssl || exit /b 1"
+              fi
+              echo "$pins" | sed 's/^/REM pinned: /'
+              echo
+              if [ "${{ matrix.toolchain }}" = "CLANG" ]; then
+                echo "set \"PATH=%ProgramFiles%\\LLVM\\bin;%PATH%\""
+              fi
+              echo "set CFLAGS=${{ env.BASE_CFLAGS }} ${{ matrix.cflags }}"
+              echo "cmake -B build -G \"${{ matrix.generator }}\" -DARCH=${{ matrix.arch }} -DTOOLCHAIN=${{ matrix.toolchain }} -DTARGET=${{ matrix.target }} -DCRYPTO=${{ matrix.crypto }} ${{ matrix.cmake_extra }} || exit /b 1"
+              echo "cmake --build build --target copy_sample_key"
+              echo "cmake --build build || exit /b 1"
+              echo
+              echo "cd build\\bin"
+              for t in $UNIT_TESTS ${{ matrix.extra_tests }}; do echo "if exist $t.exe $t.exe"; done
+            } > "$f"
+          else
+            f=repro/repro.sh
+            { echo "#!/usr/bin/env bash"
+              echo "$header" | sed 's/^/# /'
+              if [ -n "${{ matrix.shell }}" ]; then
+                echo "# Run inside an MSYS2 UCRT64 shell."
+              fi
+              if [ "${{ matrix.arch }}" = "ia32" ] && [ "${{ runner.os }}" = "Linux" ]; then
+                echo "# -m32 needs the 32-bit C library, as Ubuntu's gcc-multilib installs."
+              fi
+              echo "set -euo pipefail"
+              echo
+              echo "git clone $url.git libspdm-repro"
+              echo "cd libspdm-repro"
+              if [ -n "$fetch_ref" ]; then echo "$fetch_ref"; fi
+              echo "$checkout_ref"
+              echo "git submodule update --init --depth 1 unit_test/cmockalib/cmocka os_stub/mbedtlslib/mbedtls"
+              if [ "${{ matrix.crypto }}" = "openssl" ]; then
+                echo "git submodule update --init --depth 1 os_stub/openssllib/openssl"
+              fi
+              echo "$pins" | sed 's/^/# pinned: /'
+              echo
+              echo "export CFLAGS='${{ env.BASE_CFLAGS }} ${{ matrix.cflags }}'"
+              # The OpenSSL prefix is under the clone, so these lines are
+              # emitted unexpanded.
+              binary=""
+              if [ "${{ matrix.openssl_binary }}" = "true" ]; then
+                # Absent only if the job failed before "Build OpenSSL binaries".
+                if [ -f build_openssl_binary.sh ]; then cat build_openssl_binary.sh; fi
+                echo 'export CFLAGS="$CFLAGS -I$OPENSSL_BINARY/include"'
+                binary=' -DENABLE_BINARY_BUILD=1 -DCOMPILED_LIBCRYPTO_PATH="$OPENSSL_BINARY/lib/libcrypto.so" -DCOMPILED_LIBSSL_PATH="$OPENSSL_BINARY/lib/libssl.so"'
+              fi
+              if [ -n "${{ matrix.generator }}" ]; then
+                echo "cmake -B build -G \"${{ matrix.generator }}\" -DARCH=${{ matrix.arch }} -DTOOLCHAIN=${{ matrix.toolchain }} -DTARGET=${{ matrix.target }} -DCRYPTO=${{ matrix.crypto }} ${{ matrix.cmake_extra }}$binary"
+              else
+                echo "cmake -B build -DARCH=${{ matrix.arch }} -DTOOLCHAIN=${{ matrix.toolchain }} -DTARGET=${{ matrix.target }} -DCRYPTO=${{ matrix.crypto }} ${{ matrix.cmake_extra }}$binary"
+              fi
+              # build/bin exists only when unit tests or fuzzing harnesses are
+              # built; see the Build step.
+              if [ "${{ matrix.expect_tests }}" != "false" ] || [ "${{ matrix.seeds }}" = "true" ]; then
+                echo "cmake --build build --target copy_sample_key"
+              fi
+              if [ "${{ matrix.seeds }}" = "true" ]; then
+                echo "cmake --build build --target copy_seed"
+              fi
+              echo "cmake --build build --parallel \"\$(getconf _NPROCESSORS_ONLN)\""
+              if [ "${{ matrix.expect_tests }}" != "false" ] || [ "${{ matrix.seeds }}" = "true" ]; then
+                echo
+                echo "cd build/bin"
+                for t in $UNIT_TESTS ${{ matrix.extra_tests }}; do echo "if [ -x ./$t ]; then ./$t; fi"; done
+              fi
+              if [ "${{ matrix.seeds }}" = "true" ]; then
+                echo "./run_initial_seed.sh"
+              fi
+            } > "$f"
+            chmod +x "$f"
+          fi
+
+          # The step log is the first place anyone looks, and unlike the job
+          # summary it is reachable from the API, so echo the platform
+          # identity there too.
+          echo "$header"
+
+          # Legibility for every run, not just failures: the invocation is
+          # visible in the UI without downloading anything.
+          { echo "<details><summary>Reproducer</summary>"
+            echo
+            echo '```'
+            cat "$f"
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reproducer
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repro-${{ matrix.name }}
+          path: |
+            repro/
+            build/CMakeCache.txt
+          retention-days: 14
+
+  windows-msvc:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-ia32-vs-mbedtls-debug
+            os: windows-latest
+            arch: ia32
+            toolchain: VS
+            crypto: mbedtls
+            target: Debug
+            msvc_arch: x86
+            generator: NMake Makefiles
+
+          - name: windows-ia32-vs-openssl-release
+            os: windows-latest
+            arch: ia32
+            toolchain: VS
+            crypto: openssl
+            target: Release
+            msvc_arch: x86
+            generator: NMake Makefiles
+
+          - name: windows-x64-vs-openssl-debug
+            os: windows-latest
+            arch: x64
+            toolchain: VS
+            crypto: openssl
+            target: Debug
+            msvc_arch: x64
+            generator: NMake Makefiles
+
+          - name: windows-x64-vs-mbedtls-debug
+            os: windows-latest
+            arch: x64
+            toolchain: VS
+            crypto: mbedtls
+            target: Debug
+            msvc_arch: x64
+            generator: NMake Makefiles
+
+          - name: windows-ia32-vs-openssl-debug
+            os: windows-latest
+            arch: ia32
+            toolchain: VS
+            crypto: openssl
+            target: Debug
+            msvc_arch: x86
+            generator: NMake Makefiles
+
+          - name: windows-x64-vs-mbedtls-release
+            os: windows-latest
+            arch: x64
+            toolchain: VS
+            crypto: mbedtls
+            target: Release
+            msvc_arch: x64
+            generator: NMake Makefiles
+
+          - name: windows-x64-vs-openssl-release
+            os: windows-latest
+            arch: x64
+            toolchain: VS
+            crypto: openssl
+            target: Release
+            msvc_arch: x64
+            generator: NMake Makefiles
+
+          - name: windows-aarch64-vs-mbedtls-debug
+            os: windows-11-arm
+            arch: aarch64
+            toolchain: VS
+            crypto: mbedtls
+            target: Debug
+            msvc_arch: arm64
+            generator: NMake Makefiles
+
+          - name: windows-aarch64-vs-openssl-release
+            os: windows-11-arm
+            arch: aarch64
+            toolchain: VS
+            crypto: openssl
+            target: Release
+            msvc_arch: arm64
+            generator: NMake Makefiles
+
+          # CLANG on Windows compiles with clang-cl and links with lld-link,
+          # using the developer environment's headers and libraries. OpenSSL's
+          # build still uses cl, so the OpenSSL job also links clang-cl code
+          # against an MSVC-built OpenSSL.
+          - name: windows-x64-clang-openssl-debug
+            os: windows-latest
+            arch: x64
+            toolchain: CLANG
+            crypto: openssl
+            target: Debug
+            msvc_arch: x64
+            generator: NMake Makefiles
+
+          - name: windows-ia32-clang-mbedtls-release
+            os: windows-latest
+            arch: ia32
+            toolchain: CLANG
+            crypto: mbedtls
+            target: Release
+            msvc_arch: x86
+            generator: NMake Makefiles
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # The submodules are fetched in a later step so that cmocka can be served
+          # from the cache. A fetch failure inside this step aborts the job before
+          # any cache is consulted, which is what makes cmocka's host a source of
+          # unrelated test failures.
+          submodules: false
+          # Nothing after this step needs to talk to the remote, and the jobs
+          # run build scripts from the pull request's own tree.
+          persist-credentials: false
+
+      # cmocka is the only submodule not hosted on github.com, and gitlab.com is
+      # reachable less reliably from the runners. Its source does not vary by
+      # configuration, so a single entry keyed on the pinned revision serves every
+      # matrix entry, and gitlab.com is contacted only when that pin moves.
+      - name: cmocka revision
+        id: cmocka
+        shell: bash
+        run: |
+          echo "sha=$(git ls-tree HEAD unit_test/cmockalib/cmocka | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cmocka
+        id: cmocka-cache
+        uses: actions/cache@v6
+        with:
+          path: unit_test/cmockalib/cmocka
+          key: cmocka-${{ steps.cmocka.outputs.sha }}
+
+      - name: Fetch submodules
+        shell: bash
+        run: |
+          # Retry rather than fail the job on a transient fetch error. A cache hit
+          # means cmocka is already present, so it is not fetched at all.
+          fetch() {
+            local path=$1
+            shift
+            for attempt in 1 2 3; do
+              if git submodule update --init "$@" "$path"; then
+                return 0
+              fi
+              echo "fetch of $path failed, attempt $attempt"
+              sleep $((attempt * 15))
+            done
+            return 1
+          }
+
+          if [ "${{ steps.cmocka-cache.outputs.cache-hit }}" != "true" ]; then
+            fetch unit_test/cmockalib/cmocka --recursive
+          else
+            # The cached .git file points into .git/modules, which this
+            # checkout does not have, and git submodule commands fail on it.
+            rm -f unit_test/cmockalib/cmocka/.git
+          fi
+          # libspdm builds Mbed TLS and OpenSSL from the pinned commits' sources
+          # alone, so neither their history nor their own submodules are fetched.
+          fetch os_stub/mbedtlslib/mbedtls --depth 1
+          if [ "${{ matrix.crypto }}" = "openssl" ]; then
+            fetch os_stub/openssllib/openssl --depth 1
+          fi
+      # OpenSSL is an ExternalProject with its own CFLAGS, so no LIBSPDM_*
+      # macro reaches it: one entry serves every configuration on a given
+      # platform. Measured at ~100 MB on POSIX and ~344 MB on Windows, so
+      # caching the tree wholesale is affordable and avoids maintaining a
+      # list of which paths have consumers -- the Windows DLL lives in the
+      # build tree, not the install tree, which such a list would miss.
+      - name: OpenSSL revision
+        id: ossl
+        shell: bash
+        run: |
+          echo "sha=$(git -C os_stub/openssllib/openssl rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      # The OpenSSL revision precedes the runner image in the key so that
+      # restore-keys can fall back to the same revision's tree from an older
+      # image, rather than rebuilding whenever an image rollout lands. The
+      # fallback therefore reuses objects from the older image's compiler
+      # until the revision changes. Because the prefix pins the revision,
+      # stamps from one revision are never paired with a tree from another.
+      # The key omits TARGET and the macros because neither changes what
+      # OpenSSL builds.
+      - name: Cache OpenSSL build
+        if: matrix.crypto == 'openssl'
+        uses: actions/cache@v6
+        with:
+          path: build/os_stub/openssllib
+          key: openssl-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ steps.ossl.outputs.sha }}-${{ steps.ossl.outputs.image }}
+          restore-keys: |
+            openssl-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ steps.ossl.outputs.sha }}-
+
+      - name: Set up MSVC
+        uses: TheMrMilchmann/setup-msvc-dev@b01428496a7be6ea8716337c299ffccc9fadc0c8 # v4.1.1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      # The CLANG toolchain runs clang-cl and lld-link from PATH. Put the
+      # image's LLVM there explicitly rather than depend on whether the image
+      # or the developer environment already does.
+      - name: Set up LLVM
+        if: matrix.toolchain == 'CLANG'
+        run: |
+          $llvm = "$env:ProgramFiles\LLVM\bin"
+          if (-not (Test-Path "$llvm\clang-cl.exe")) {
+            Write-Output "::error::clang-cl.exe not found in $llvm"
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $llvm
+          & "$llvm\clang-cl.exe" --version
+
+      # Windows/MSVC uses the default shell rather than bash: OpenSSL's
+      # Configure is a Perl script, and under Git Bash `perl` resolves to the
+      # bundled MSYS interpreter, which lacks modules Configure requires.
+      - name: Configure (Windows/MSVC)
+        env:
+          CFLAGS: ${{ env.BASE_CFLAGS }} ${{ matrix.cflags }}
+        run: |
+          cmake -B build -G "${{ matrix.generator }}" `
+            -DARCH=${{ matrix.arch }} `
+            -DTOOLCHAIN=${{ matrix.toolchain }} `
+            -DTARGET=${{ matrix.target }} `
+            -DCRYPTO=${{ matrix.crypto }} `
+            ${{ matrix.cmake_extra }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build (Windows/MSVC)
+        run: |
+          if ('${{ matrix.expect_tests }}' -ne 'false') {
+            cmake --build build --target copy_sample_key
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cmake --build build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Implements "For any configuration, run all basic unit tests", plus any
+      # extended unit test whose requirement this configuration satisfies.
+      # Each test is bounded so a hang fails the job instead of stalling it.
+      # One step per test, so the Actions UI shows a separate pass/fail entry
+      # for each. A single looping step buries later tests below the log
+      # viewer's truncation point. The shared runner keeps the binary lookup
+      # and the timeout guard in one place rather than in six copies.
+      - name: Prepare test runner
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: |
+          cat > run_test.sh <<'RUNNER'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          t="$1"
+
+          exe=""
+          if [ -x "build/bin/$t" ]; then
+            exe="$t"
+          elif [ -x "build/bin/$t.exe" ]; then
+            exe="$t.exe"
+          fi
+
+          # Basic unit tests require no additional configuration, so a missing
+          # one means coverage was lost rather than legitimately skipped.
+          if [ -z "$exe" ]; then
+            echo "::error::$t was not built"
+            echo "- \`$t\`: **not built**" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 1
+          fi
+
+          # macOS has no GNU timeout; fall back to gtimeout, then to perl.
+          if command -v timeout >/dev/null 2>&1; then
+            ( cd build/bin && timeout 600 "./$exe" )
+          elif command -v gtimeout >/dev/null 2>&1; then
+            ( cd build/bin && gtimeout 600 "./$exe" )
+          else
+            ( cd build/bin && perl -e 'alarm shift; exec @ARGV' 600 "./$exe" )
+          fi
+          rc=$?
+
+          if [ "$rc" -eq 0 ]; then
+            echo "- \`$t\`: pass" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          else
+            echo "- \`$t\`: **FAIL** (exit $rc)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            echo "::error::$t failed with exit $rc"
+          fi
+          exit $rc
+          RUNNER
+          chmod +x run_test.sh
+          echo "### ${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test Requester
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_requester
+
+      - name: Test Responder
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_responder
+
+      - name: Test Common
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_common
+
+      - name: Test SPDM Crypt
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_crypt
+
+      - name: Test Crypt
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_crypt
+
+      - name: Test Secured Message
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_secured_message
+
+      - name: Test Transport
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_transport
+
+      # Extended unit test: runs only where its requirement is satisfied.
+      - name: Test FIPS
+        if: contains(matrix.extra_tests, 'test_spdm_fips')
+        shell: bash
+        run: ./run_test.sh test_spdm_fips
+
+      # DISABLE_TESTS gates 87 test subdirectories, so this checks that nothing
+      # test-shaped was produced, and that libraries still were -- otherwise an
+      # empty build tree would satisfy the check vacuously.
+      - name: Verify no tests were built
+        if: matrix.expect_tests == 'false'
+        shell: bash
+        run: |
+          # build/bin does not exist when tests are disabled. Redirecting find's
+          # stderr hides the message but not its exit status, which pipefail
+          # propagates and set -e turns into a silent step failure, so test for
+          # the directory instead of relying on 2>/dev/null.
+          if [ -d build/bin ]; then
+            stray=$(find build/bin -maxdepth 1 -name 'test_*' | wc -l)
+          else
+            stray=0
+          fi
+          if [ -d build ]; then
+            libs=$(find build -type f \( -name '*.a' -o -name '*.lib' \) | wc -l)
+          else
+            libs=0
+          fi
+          echo "DISABLE_TESTS check: $stray test artifacts under build/bin, $libs libraries built"
+          {
+            echo "### ${{ matrix.name }}"
+            echo ""
+            echo "DISABLE_TESTS: $stray test artifacts, $libs libraries"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$stray" -ne 0 ]; then
+            echo "::error::DISABLE_TESTS was set but build/bin holds $stray test artifacts"
+            exit 1
+          fi
+          if [ "$libs" -eq 0 ]; then
+            echo "::error::DISABLE_TESTS build produced no libraries; the check would pass vacuously"
+            exit 1
+          fi
+      # Reproducer, generated from the job's own variables so that it cannot
+      # drift from what actually ran. The script restores the source tree but
+      # not the toolchain, so the compiler identity is recorded in the header:
+      # identical source can produce different diagnostics on different
+      # compiler versions.
+      - name: Generate reproducer
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p repro
+
+          # A failed configure leaves no build tree, and this step runs on
+          # always(). "ls ... | head" exits non-zero there, which pipefail and
+          # set -e turn into a silent step failure, losing the reproducer in
+          # exactly the case that most needs one.
+          ccfile=""
+          if [ -d build/CMakeFiles ]; then
+            ccfile=$(find build/CMakeFiles -name CMakeCCompiler.cmake -print -quit)
+          fi
+          cid=$(sed -n 's/^set(CMAKE_C_COMPILER_ID "\(.*\)")/\1/p' "$ccfile" 2>/dev/null || true)
+          cver=$(sed -n 's/^set(CMAKE_C_COMPILER_VERSION "\(.*\)")/\1/p' "$ccfile" 2>/dev/null || true)
+          compiler="${cid:-unknown} ${cver:-unknown}"
+          image="${ImageOS:-unknown} ${ImageVersion:-unknown}"
+
+          # The image label identifies the runner build, not what is actually
+          # underneath it. Record the distro and kernel too, so a reader can
+          # tell how far their machine differs from the one that failed.
+          if [ -r /etc/os-release ]; then
+            osname=$(grep -m1 '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '"' || true)
+          elif command -v sw_vers >/dev/null 2>&1; then
+            osname="$(sw_vers -productName) $(sw_vers -productVersion)"
+          else
+            osname=$(cmd //c ver 2>/dev/null | tr -d '[:cntrl:]' | grep -m1 Windows || true)
+          fi
+          kernel=$(uname -srm 2>/dev/null)
+          url="${{ github.server_url }}/${{ github.repository }}"
+          run_url="$url/actions/runs/${{ github.run_id }}"
+
+          # On a pull_request event github.sha is the ephemeral merge commit
+          # under refs/pull/N/merge, which a plain clone does not fetch. Fetch
+          # that ref explicitly so the script checks out what CI actually built.
+          pr="${{ github.event.pull_request.number }}"
+          if [ -n "$pr" ]; then
+            fetch_ref="git fetch origin refs/pull/$pr/merge"
+            checkout_ref="git checkout FETCH_HEAD"
+          else
+            fetch_ref=""
+            checkout_ref="git checkout ${{ github.sha }}"
+          fi
+
+          # Informational: the checkout above already pins these, but recording
+          # them lets a reader verify the tree is what the job built.
+          pins=$(git submodule status 2>/dev/null | awk '{print $2" "$1}' || true)
+
+          header="Reproduces: ${{ matrix.name }}
+          Run:        $run_url
+          Runner:     ${{ matrix.os }} (image $image)
+          OS:         ${osname:-unknown}
+          Kernel:     ${kernel:-unknown}
+          Compiler:   $compiler
+          NOTE: this restores the source tree, not the toolchain. If the local
+                compiler differs from the one above, a non-reproduction is
+                inconclusive rather than a refutation."
+
+          if [ "${{ runner.os }}" = "Windows" ] && [ -z "${{ matrix.shell }}" ]; then
+            f=repro/repro.bat
+            { echo "@echo off"
+              echo "$header" | sed 's/^/REM /'
+              echo "REM Run from a Visual Studio Developer Command Prompt for ${{ matrix.msvc_arch }}."
+              echo
+              echo "git clone $url.git libspdm-repro || exit /b 1"
+              echo "cd libspdm-repro || exit /b 1"
+              if [ -n "$fetch_ref" ]; then echo "$fetch_ref || exit /b 1"; fi
+              echo "$checkout_ref || exit /b 1"
+              echo "git submodule update --init --depth 1 unit_test/cmockalib/cmocka os_stub/mbedtlslib/mbedtls || exit /b 1"
+              if [ "${{ matrix.crypto }}" = "openssl" ]; then
+                echo "git submodule update --init --depth 1 os_stub/openssllib/openssl || exit /b 1"
+              fi
+              echo "$pins" | sed 's/^/REM pinned: /'
+              echo
+              if [ "${{ matrix.toolchain }}" = "CLANG" ]; then
+                echo "set \"PATH=%ProgramFiles%\\LLVM\\bin;%PATH%\""
+              fi
+              echo "set CFLAGS=${{ env.BASE_CFLAGS }} ${{ matrix.cflags }}"
+              echo "cmake -B build -G \"${{ matrix.generator }}\" -DARCH=${{ matrix.arch }} -DTOOLCHAIN=${{ matrix.toolchain }} -DTARGET=${{ matrix.target }} -DCRYPTO=${{ matrix.crypto }} ${{ matrix.cmake_extra }} || exit /b 1"
+              echo "cmake --build build --target copy_sample_key"
+              echo "cmake --build build || exit /b 1"
+              echo
+              echo "cd build\\bin"
+              for t in $UNIT_TESTS ${{ matrix.extra_tests }}; do echo "if exist $t.exe $t.exe"; done
+            } > "$f"
+          else
+            f=repro/repro.sh
+            { echo "#!/usr/bin/env bash"
+              echo "$header" | sed 's/^/# /'
+              if [ -n "${{ matrix.shell }}" ]; then
+                echo "# Run inside an MSYS2 UCRT64 shell."
+              fi
+              echo "set -euo pipefail"
+              echo
+              echo "git clone $url.git libspdm-repro"
+              echo "cd libspdm-repro"
+              if [ -n "$fetch_ref" ]; then echo "$fetch_ref"; fi
+              echo "$checkout_ref"
+              echo "git submodule update --init --depth 1 unit_test/cmockalib/cmocka os_stub/mbedtlslib/mbedtls"
+              if [ "${{ matrix.crypto }}" = "openssl" ]; then
+                echo "git submodule update --init --depth 1 os_stub/openssllib/openssl"
+              fi
+              echo "$pins" | sed 's/^/# pinned: /'
+              echo
+              echo "export CFLAGS='${{ env.BASE_CFLAGS }} ${{ matrix.cflags }}'"
+              if [ -n "${{ matrix.generator }}" ]; then
+                echo "cmake -B build -G \"${{ matrix.generator }}\" -DARCH=${{ matrix.arch }} -DTOOLCHAIN=${{ matrix.toolchain }} -DTARGET=${{ matrix.target }} -DCRYPTO=${{ matrix.crypto }} ${{ matrix.cmake_extra }}"
+              else
+                echo "cmake -B build -DARCH=${{ matrix.arch }} -DTOOLCHAIN=${{ matrix.toolchain }} -DTARGET=${{ matrix.target }} -DCRYPTO=${{ matrix.crypto }} ${{ matrix.cmake_extra }}"
+              fi
+              echo "cmake --build build --target copy_sample_key"
+              echo "cmake --build build --parallel \"\$(getconf _NPROCESSORS_ONLN)\""
+              echo
+              echo "cd build/bin"
+              for t in $UNIT_TESTS ${{ matrix.extra_tests }}; do echo "if [ -x ./$t ]; then ./$t; fi"; done
+            } > "$f"
+            chmod +x "$f"
+          fi
+
+          # The step log is the first place anyone looks, and unlike the job
+          # summary it is reachable from the API, so echo the platform
+          # identity there too.
+          echo "$header"
+
+          # Legibility for every run, not just failures: the invocation is
+          # visible in the UI without downloading anything.
+          { echo "<details><summary>Reproducer</summary>"
+            echo
+            echo '```'
+            cat "$f"
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reproducer
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repro-${{ matrix.name }}
+          path: |
+            repro/
+            build/CMakeCache.txt
+          retention-days: 14
+
+  # Single required status check, so branch protection does not have to
+  # enumerate every matrix job.
+
+  mingw:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # MinGW GCC: the only jobs compiling Windows platform code with GCC
+          # and its -Werror set.
+          - name: windows-x64-mingw-mbedtls-release
+            os: windows-latest
+            arch: x64
+            toolchain: GCC
+            crypto: mbedtls
+            target: Release
+            shell: 'msys2 {0}'
+            generator: MSYS Makefiles
+
+          - name: windows-x64-mingw-openssl-debug
+            os: windows-latest
+            arch: x64
+            toolchain: GCC
+            crypto: openssl
+            target: Debug
+            shell: 'msys2 {0}'
+            generator: MSYS Makefiles
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # The submodules are fetched in a later step so that cmocka can be served
+          # from the cache. A fetch failure inside this step aborts the job before
+          # any cache is consulted, which is what makes cmocka's host a source of
+          # unrelated test failures.
+          submodules: false
+          # Nothing after this step needs to talk to the remote, and the jobs
+          # run build scripts from the pull request's own tree.
+          persist-credentials: false
+
+      # cmocka is the only submodule not hosted on github.com, and gitlab.com is
+      # reachable less reliably from the runners. Its source does not vary by
+      # configuration, so a single entry keyed on the pinned revision serves every
+      # matrix entry, and gitlab.com is contacted only when that pin moves.
+      - name: cmocka revision
+        id: cmocka
+        shell: bash
+        run: |
+          echo "sha=$(git ls-tree HEAD unit_test/cmockalib/cmocka | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cmocka
+        id: cmocka-cache
+        uses: actions/cache@v6
+        with:
+          path: unit_test/cmockalib/cmocka
+          key: cmocka-${{ steps.cmocka.outputs.sha }}
+
+      - name: Fetch submodules
+        shell: bash
+        run: |
+          # Retry rather than fail the job on a transient fetch error. A cache hit
+          # means cmocka is already present, so it is not fetched at all.
+          fetch() {
+            local path=$1
+            shift
+            for attempt in 1 2 3; do
+              if git submodule update --init "$@" "$path"; then
+                return 0
+              fi
+              echo "fetch of $path failed, attempt $attempt"
+              sleep $((attempt * 15))
+            done
+            return 1
+          }
+
+          if [ "${{ steps.cmocka-cache.outputs.cache-hit }}" != "true" ]; then
+            fetch unit_test/cmockalib/cmocka --recursive
+          else
+            # The cached .git file points into .git/modules, which this
+            # checkout does not have, and git submodule commands fail on it.
+            rm -f unit_test/cmockalib/cmocka/.git
+          fi
+          # libspdm builds Mbed TLS and OpenSSL from the pinned commits' sources
+          # alone, so neither their history nor their own submodules are fetched.
+          fetch os_stub/mbedtlslib/mbedtls --depth 1
+          if [ "${{ matrix.crypto }}" = "openssl" ]; then
+            fetch os_stub/openssllib/openssl --depth 1
+          fi
+
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          update: true
+          install: git make
+          pacboy: toolchain:p cmake:p
+
+      # OpenSSL is an ExternalProject with its own CFLAGS, so no LIBSPDM_*
+      # macro reaches it: one entry serves every configuration on a given
+      # platform. Measured at ~100 MB on POSIX and ~344 MB on Windows, so
+      # caching the tree wholesale is affordable and avoids maintaining a
+      # list of which paths have consumers -- the Windows DLL lives in the
+      # build tree, not the install tree, which such a list would miss.
+      - name: OpenSSL revision
+        id: ossl
+        shell: bash
+        run: |
+          echo "sha=$(git -C os_stub/openssllib/openssl rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # MSYS2 installs MinGW's GCC when the job runs, so the runner image says
+      # nothing about the compiler that builds OpenSSL. Record that compiler,
+      # and the MSYS2 environment that selects its C runtime, instead.
+      # GITHUB_OUTPUT is a Windows path, which cygpath converts.
+      - name: MinGW compiler
+        id: mingw_cc
+        shell: 'msys2 {0}'
+        run: |
+          echo "version=$MSYSTEM-gcc-$(gcc -dumpfullversion)" >> "$(cygpath -u "$GITHUB_OUTPUT")"
+
+      # The key names the compiler that builds OpenSSL, so it changes only
+      # when the OpenSSL revision, MinGW's GCC or its environment does. Each
+      # needs a rebuild, so there is no fallback to restore. The key omits
+      # TARGET and the macros because neither changes what OpenSSL builds.
+      - name: Cache OpenSSL build
+        if: matrix.crypto == 'openssl'
+        uses: actions/cache@v6
+        with:
+          path: build/os_stub/openssllib
+          key: openssl-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ steps.ossl.outputs.sha }}-${{ steps.mingw_cc.outputs.version }}
+
+      # MinGW needs the MSYS2 shell for its toolchain and the MSYS generator.
+      # `shell:` cannot reference the matrix context, so these are separate
+      # steps rather than a matrix-driven shell.
+      - name: Configure (MinGW)
+        shell: 'msys2 {0}'
+        env:
+          CFLAGS: ${{ env.BASE_CFLAGS }} ${{ matrix.cflags }}
+        run: |
+          cmake -B build -G "${{ matrix.generator }}" \
+            -DARCH=${{ matrix.arch }} \
+            -DTOOLCHAIN=${{ matrix.toolchain }} \
+            -DTARGET=${{ matrix.target }} \
+            -DCRYPTO=${{ matrix.crypto }} \
+            ${{ matrix.cmake_extra }}
+
+      - name: Build (MinGW)
+        shell: 'msys2 {0}'
+        run: |
+          jobs=$(nproc 2>/dev/null || echo 2)
+          echo "Building with --parallel $jobs"
+          cmake --build build --target copy_sample_key
+          cmake --build build --parallel "$jobs"
+          # The test step runs under Git Bash, which needs the MinGW runtime
+          # DLLs on PATH to launch binaries this toolchain produced.
+          # $GITHUB_PATH is a Windows path, so convert it for the MSYS2 shell.
+          cygpath -w /ucrt64/bin >> "$(cygpath -u "$GITHUB_PATH")"
+
+      # Implements "For any configuration, run all basic unit tests", plus any
+      # extended unit test whose requirement this configuration satisfies.
+      # Each test is bounded so a hang fails the job instead of stalling it.
+      # One step per test, so the Actions UI shows a separate pass/fail entry
+      # for each. A single looping step buries later tests below the log
+      # viewer's truncation point. The shared runner keeps the binary lookup
+      # and the timeout guard in one place rather than in six copies.
+      - name: Prepare test runner
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: |
+          cat > run_test.sh <<'RUNNER'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          t="$1"
+
+          exe=""
+          if [ -x "build/bin/$t" ]; then
+            exe="$t"
+          elif [ -x "build/bin/$t.exe" ]; then
+            exe="$t.exe"
+          fi
+
+          # Basic unit tests require no additional configuration, so a missing
+          # one means coverage was lost rather than legitimately skipped.
+          if [ -z "$exe" ]; then
+            echo "::error::$t was not built"
+            echo "- \`$t\`: **not built**" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 1
+          fi
+
+          # macOS has no GNU timeout; fall back to gtimeout, then to perl.
+          if command -v timeout >/dev/null 2>&1; then
+            ( cd build/bin && timeout 600 "./$exe" )
+          elif command -v gtimeout >/dev/null 2>&1; then
+            ( cd build/bin && gtimeout 600 "./$exe" )
+          else
+            ( cd build/bin && perl -e 'alarm shift; exec @ARGV' 600 "./$exe" )
+          fi
+          rc=$?
+
+          if [ "$rc" -eq 0 ]; then
+            echo "- \`$t\`: pass" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          else
+            echo "- \`$t\`: **FAIL** (exit $rc)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            echo "::error::$t failed with exit $rc"
+          fi
+          exit $rc
+          RUNNER
+          chmod +x run_test.sh
+          echo "### ${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test Requester
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_requester
+
+      - name: Test Responder
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_responder
+
+      - name: Test Common
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_common
+
+      - name: Test SPDM Crypt
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_crypt
+
+      - name: Test Crypt
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_crypt
+
+      - name: Test Secured Message
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_secured_message
+
+      - name: Test Transport
+        if: matrix.expect_tests != 'false'
+        shell: bash
+        run: ./run_test.sh test_spdm_transport
+
+      # Extended unit test: runs only where its requirement is satisfied.
+      - name: Test FIPS
+        if: contains(matrix.extra_tests, 'test_spdm_fips')
+        shell: bash
+        run: ./run_test.sh test_spdm_fips
+
+      # DISABLE_TESTS gates 87 test subdirectories, so this checks that nothing
+      # test-shaped was produced, and that libraries still were -- otherwise an
+      # empty build tree would satisfy the check vacuously.
+      - name: Verify no tests were built
+        if: matrix.expect_tests == 'false'
+        shell: bash
+        run: |
+          # build/bin does not exist when tests are disabled. Redirecting find's
+          # stderr hides the message but not its exit status, which pipefail
+          # propagates and set -e turns into a silent step failure, so test for
+          # the directory instead of relying on 2>/dev/null.
+          if [ -d build/bin ]; then
+            stray=$(find build/bin -maxdepth 1 -name 'test_*' | wc -l)
+          else
+            stray=0
+          fi
+          if [ -d build ]; then
+            libs=$(find build -type f \( -name '*.a' -o -name '*.lib' \) | wc -l)
+          else
+            libs=0
+          fi
+          echo "DISABLE_TESTS check: $stray test artifacts under build/bin, $libs libraries built"
+          {
+            echo "### ${{ matrix.name }}"
+            echo ""
+            echo "DISABLE_TESTS: $stray test artifacts, $libs libraries"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$stray" -ne 0 ]; then
+            echo "::error::DISABLE_TESTS was set but build/bin holds $stray test artifacts"
+            exit 1
+          fi
+          if [ "$libs" -eq 0 ]; then
+            echo "::error::DISABLE_TESTS build produced no libraries; the check would pass vacuously"
+            exit 1
+          fi
+      # Reproducer, generated from the job's own variables so that it cannot
+      # drift from what actually ran. The script restores the source tree but
+      # not the toolchain, so the compiler identity is recorded in the header:
+      # identical source can produce different diagnostics on different
+      # compiler versions.
+      - name: Generate reproducer
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p repro
+
+          # A failed configure leaves no build tree, and this step runs on
+          # always(). "ls ... | head" exits non-zero there, which pipefail and
+          # set -e turn into a silent step failure, losing the reproducer in
+          # exactly the case that most needs one.
+          ccfile=""
+          if [ -d build/CMakeFiles ]; then
+            ccfile=$(find build/CMakeFiles -name CMakeCCompiler.cmake -print -quit)
+          fi
+          cid=$(sed -n 's/^set(CMAKE_C_COMPILER_ID "\(.*\)")/\1/p' "$ccfile" 2>/dev/null || true)
+          cver=$(sed -n 's/^set(CMAKE_C_COMPILER_VERSION "\(.*\)")/\1/p' "$ccfile" 2>/dev/null || true)
+          compiler="${cid:-unknown} ${cver:-unknown}"
+          image="${ImageOS:-unknown} ${ImageVersion:-unknown}"
+
+          # The image label identifies the runner build, not what is actually
+          # underneath it. Record the distro and kernel too, so a reader can
+          # tell how far their machine differs from the one that failed.
+          if [ -r /etc/os-release ]; then
+            osname=$(grep -m1 '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '"' || true)
+          elif command -v sw_vers >/dev/null 2>&1; then
+            osname="$(sw_vers -productName) $(sw_vers -productVersion)"
+          else
+            osname=$(cmd //c ver 2>/dev/null | tr -d '[:cntrl:]' | grep -m1 Windows || true)
+          fi
+          kernel=$(uname -srm 2>/dev/null)
+          url="${{ github.server_url }}/${{ github.repository }}"
+          run_url="$url/actions/runs/${{ github.run_id }}"
+
+          # On a pull_request event github.sha is the ephemeral merge commit
+          # under refs/pull/N/merge, which a plain clone does not fetch. Fetch
+          # that ref explicitly so the script checks out what CI actually built.
+          pr="${{ github.event.pull_request.number }}"
+          if [ -n "$pr" ]; then
+            fetch_ref="git fetch origin refs/pull/$pr/merge"
+            checkout_ref="git checkout FETCH_HEAD"
+          else
+            fetch_ref=""
+            checkout_ref="git checkout ${{ github.sha }}"
+          fi
+
+          # Informational: the checkout above already pins these, but recording
+          # them lets a reader verify the tree is what the job built.
+          pins=$(git submodule status 2>/dev/null | awk '{print $2" "$1}' || true)
+
+          header="Reproduces: ${{ matrix.name }}
+          Run:        $run_url
+          Runner:     ${{ matrix.os }} (image $image)
+          OS:         ${osname:-unknown}
+          Kernel:     ${kernel:-unknown}
+          Compiler:   $compiler
+          NOTE: this restores the source tree, not the toolchain. If the local
+                compiler differs from the one above, a non-reproduction is
+                inconclusive rather than a refutation."
+
+          if [ "${{ runner.os }}" = "Windows" ] && [ -z "${{ matrix.shell }}" ]; then
+            f=repro/repro.bat
+            { echo "@echo off"
+              echo "$header" | sed 's/^/REM /'
+              echo "REM Run from a Visual Studio Developer Command Prompt for ${{ matrix.msvc_arch }}."
+              echo
+              echo "git clone $url.git libspdm-repro || exit /b 1"
+              echo "cd libspdm-repro || exit /b 1"
+              if [ -n "$fetch_ref" ]; then echo "$fetch_ref || exit /b 1"; fi
+              echo "$checkout_ref || exit /b 1"
+              echo "git submodule update --init --depth 1 unit_test/cmockalib/cmocka os_stub/mbedtlslib/mbedtls || exit /b 1"
+              if [ "${{ matrix.crypto }}" = "openssl" ]; then
+                echo "git submodule update --init --depth 1 os_stub/openssllib/openssl || exit /b 1"
+              fi
+              echo "$pins" | sed 's/^/REM pinned: /'
+              echo
+              if [ "${{ matrix.toolchain }}" = "CLANG" ]; then
+                echo "set \"PATH=%ProgramFiles%\\LLVM\\bin;%PATH%\""
+              fi
+              echo "set CFLAGS=${{ env.BASE_CFLAGS }} ${{ matrix.cflags }}"
+              echo "cmake -B build -G \"${{ matrix.generator }}\" -DARCH=${{ matrix.arch }} -DTOOLCHAIN=${{ matrix.toolchain }} -DTARGET=${{ matrix.target }} -DCRYPTO=${{ matrix.crypto }} ${{ matrix.cmake_extra }} || exit /b 1"
+              echo "cmake --build build --target copy_sample_key"
+              echo "cmake --build build || exit /b 1"
+              echo
+              echo "cd build\\bin"
+              for t in $UNIT_TESTS ${{ matrix.extra_tests }}; do echo "if exist $t.exe $t.exe"; done
+            } > "$f"
+          else
+            f=repro/repro.sh
+            { echo "#!/usr/bin/env bash"
+              echo "$header" | sed 's/^/# /'
+              if [ -n "${{ matrix.shell }}" ]; then
+                echo "# Run inside an MSYS2 UCRT64 shell."
+              fi
+              echo "set -euo pipefail"
+              echo
+              echo "git clone $url.git libspdm-repro"
+              echo "cd libspdm-repro"
+              if [ -n "$fetch_ref" ]; then echo "$fetch_ref"; fi
+              echo "$checkout_ref"
+              echo "git submodule update --init --depth 1 unit_test/cmockalib/cmocka os_stub/mbedtlslib/mbedtls"
+              if [ "${{ matrix.crypto }}" = "openssl" ]; then
+                echo "git submodule update --init --depth 1 os_stub/openssllib/openssl"
+              fi
+              echo "$pins" | sed 's/^/# pinned: /'
+              echo
+              echo "export CFLAGS='${{ env.BASE_CFLAGS }} ${{ matrix.cflags }}'"
+              if [ -n "${{ matrix.generator }}" ]; then
+                echo "cmake -B build -G \"${{ matrix.generator }}\" -DARCH=${{ matrix.arch }} -DTOOLCHAIN=${{ matrix.toolchain }} -DTARGET=${{ matrix.target }} -DCRYPTO=${{ matrix.crypto }} ${{ matrix.cmake_extra }}"
+              else
+                echo "cmake -B build -DARCH=${{ matrix.arch }} -DTOOLCHAIN=${{ matrix.toolchain }} -DTARGET=${{ matrix.target }} -DCRYPTO=${{ matrix.crypto }} ${{ matrix.cmake_extra }}"
+              fi
+              echo "cmake --build build --target copy_sample_key"
+              echo "cmake --build build --parallel \"\$(getconf _NPROCESSORS_ONLN)\""
+              echo
+              echo "cd build/bin"
+              for t in $UNIT_TESTS ${{ matrix.extra_tests }}; do echo "if [ -x ./$t ]; then ./$t; fi"; done
+            } > "$f"
+            chmod +x "$f"
+          fi
+
+          # The step log is the first place anyone looks, and unlike the job
+          # summary it is reachable from the API, so echo the platform
+          # identity there too.
+          echo "$header"
+
+          # Legibility for every run, not just failures: the invocation is
+          # visible in the UI without downloading anything.
+          { echo "<details><summary>Reproducer</summary>"
+            echo
+            echo '```'
+            cat "$f"
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reproducer
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repro-${{ matrix.name }}
+          path: |
+            repro/
+            build/CMakeCache.txt
+          retention-days: 14
+
+  # The library defaults under sanitizers, so that a pull request that adds a
+  # leak, an out-of-bounds access, undefined behavior or a read of
+  # uninitialized memory fails here rather than in the next day's Tier 2 run.
+  #   address  ASan, with LeakSanitizer, and UBSan, plus Clang's check for
+  #            implicit integer conversions that truncate a value in
+  #            libspdm's own code, as Tier 2's configs family runs them.
+  #   memory   MemorySanitizer, which cannot share a build with ASan. It runs
+  #            in Release, since a Debug build takes about 10 minutes, longer
+  #            than any other Tier 1 job.
+  # The jobs run on ubuntu-24.04, the image on which Tier 2 runs these builds
+  # every day, rather than on ubuntu-latest. Only the unit tests are built, as
+  # the test_size images link with -nostdlib and cannot carry a sanitizer
+  # runtime. The steps are those of Tier 2's sanitizers family, with the
+  # reproducer's handling of pull requests from the posix family.
+  sanitizers:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: asan-defaults
+            sanitizer: address
+            crypto: mbedtls
+            target: Debug
+
+          - name: asan-defaults-openssl
+            sanitizer: address
+            crypto: openssl
+            target: Debug
+
+          # Every object must be instrumented, so this uses Mbed TLS, which
+          # CMake builds, rather than OpenSSL.
+          - name: msan-defaults-release
+            sanitizer: memory
+            crypto: mbedtls
+            target: Release
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # See the posix family.
+          submodules: false
+          persist-credentials: false
+
+      - name: cmocka revision
+        id: cmocka
+        shell: bash
+        run: |
+          echo "sha=$(git ls-tree HEAD unit_test/cmockalib/cmocka | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cmocka
+        id: cmocka-cache
+        uses: actions/cache@v6
+        with:
+          path: unit_test/cmockalib/cmocka
+          key: cmocka-${{ steps.cmocka.outputs.sha }}
+
+      - name: Fetch submodules
+        shell: bash
+        run: |
+          fetch() {
+            local path=$1
+            shift
+            for attempt in 1 2 3; do
+              if git submodule update --init "$@" "$path"; then
+                return 0
+              fi
+              echo "fetch of $path failed, attempt $attempt"
+              sleep $((attempt * 15))
+            done
+            return 1
+          }
+
+          if [ "${{ steps.cmocka-cache.outputs.cache-hit }}" != "true" ]; then
+            fetch unit_test/cmockalib/cmocka --recursive
+          else
+            # The cached .git file points into .git/modules, which this
+            # checkout does not have, and git submodule commands fail on it.
+            rm -f unit_test/cmockalib/cmocka/.git
+          fi
+          # libspdm builds Mbed TLS and OpenSSL from the pinned commits' sources
+          # alone, so neither their history nor their own submodules are fetched.
+          fetch os_stub/mbedtlslib/mbedtls --depth 1
+          if [ "${{ matrix.crypto }}" = "openssl" ]; then
+            fetch os_stub/openssllib/openssl --depth 1
+          fi
+
+      - name: OpenSSL revision
+        if: matrix.crypto == 'openssl'
+        id: ossl
+        shell: bash
+        run: |
+          echo "sha=$(git -C os_stub/openssllib/openssl rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      # The same key as Tier 2's Clang jobs on this runner: OpenSSL takes
+      # neither the macros nor the sanitizer flags, so their trees are
+      # interchangeable.
+      - name: Cache OpenSSL build
+        if: matrix.crypto == 'openssl'
+        uses: actions/cache@v6
+        with:
+          path: build/os_stub/openssllib
+          key: openssl-ubuntu-24.04-x64-CLANG-${{ steps.ossl.outputs.sha }}-${{ steps.ossl.outputs.image }}
+          restore-keys: |
+            openssl-ubuntu-24.04-x64-CLANG-${{ steps.ossl.outputs.sha }}-
+
+      # The commands are written to a script so that the reproducer runs exactly
+      # what this step ran.
+      #   memory   MemorySanitizer reports a read of uninitialized memory
+      #            reliably only if every object is instrumented, and Mbed
+      #            TLS's assembly cannot be. Every target reads Mbed TLS's user
+      #            configuration file, so it turns the assembly off.
+      #   address  Alignment checks are off until transport decoding returns an
+      #            aligned session ID pointer. Mbed TLS narrows values
+      #            implicitly by design, and the unit tests are not the code
+      #            under test, so both are left out of the truncation check,
+      #            though not out of ASan and UBSan.
+      - name: Select sanitizer
+        shell: bash
+        run: |
+          if [ "${{ matrix.sanitizer }}" = "memory" ]; then
+            cat > sanitizer.sh <<'SANITIZER'
+          cat > msan_mbedtls_user_config.h <<'MBEDTLS'
+          #undef MBEDTLS_HAVE_ASM
+          #undef MBEDTLS_AESNI_C
+          #undef MBEDTLS_AESCE_C
+          #undef MBEDTLS_PADLOCK_C
+          MBEDTLS
+          export SAN_CFLAGS="-fsanitize=memory -fno-omit-frame-pointer -DMBEDTLS_USER_CONFIG_FILE=\\\"$PWD/msan_mbedtls_user_config.h\\\""
+          export SAN_LDFLAGS="-fsanitize=memory"
+          SANITIZER
+          else
+            cat > sanitizer.sh <<'SANITIZER'
+          cat > sanitizer_ignorelist.txt <<'IGNORELIST'
+          [implicit-integer-truncation]
+          src:*/unit_test/*
+          src:*/os_stub/mbedtlslib/*
+          IGNORELIST
+          export SAN_CFLAGS="-fsanitize=address,undefined,implicit-integer-truncation -fno-sanitize=alignment -fno-omit-frame-pointer -fsanitize-ignorelist=$PWD/sanitizer_ignorelist.txt"
+          export SAN_LDFLAGS="-fsanitize=address,undefined"
+          SANITIZER
+          fi
+          cat sanitizer.sh
+
+          # Under MSan, the RSA key generation in test_crypt can take longer than
+          # the test timeout, so MSan neither builds nor runs it.
+          tests=""
+          for t in $UNIT_TESTS; do
+            if [ "${{ matrix.sanitizer }}" != "memory" ] || [ "$t" != "test_crypt" ]; then
+              tests="$tests $t"
+            fi
+          done
+          echo "SAN_TESTS=${tests# }" >> "$GITHUB_ENV"
+
+      - name: Configure
+        shell: bash
+        run: |
+          # A stalled mirror can outlast apt-get's own timeouts, so each attempt
+          # is bounded, and a failed one is retried. The retries skip the Azure
+          # mirror, since apt keeps a slow mirror for as long as data arrives.
+          apt_install() {
+            for attempt in 1 2 3; do
+              if sudo timeout -k 10 300 apt-get update &&
+                 sudo timeout -k 10 300 apt-get install --no-install-recommends -y "$@"; then
+                return 0
+              fi
+              echo "apt-get install $* failed, attempt $attempt"
+              if [ -f /etc/apt/apt-mirrors.txt ]; then
+                sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
+              fi
+              sleep $((attempt * 15))
+            done
+            return 1
+          }
+
+          # The CLANG toolchain archives static libraries with llvm-ar, which is
+          # not present on the stock Linux image. The same package provides
+          # llvm-symbolizer, which the sanitizers need for function names.
+          apt_install llvm
+
+          . ./sanitizer.sh
+          export CFLAGS="$BASE_CFLAGS $SAN_CFLAGS"
+          export LDFLAGS="$SAN_LDFLAGS"
+          cmake -B build \
+            -DARCH=x64 \
+            -DTOOLCHAIN=CLANG \
+            -DTARGET=${{ matrix.target }} \
+            -DCRYPTO=${{ matrix.crypto }}
+
+      - name: Build
+        shell: bash
+        run: |
+          jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 2)
+          echo "Building with --parallel $jobs"
+          cmake --build build --target copy_sample_key
+          cmake --build build --parallel "$jobs" --target $SAN_TESTS
+
+      - name: Prepare test runner
+        shell: bash
+        run: |
+          # The reports name functions only with the symbolizer.
+          if ! command -v llvm-symbolizer >/dev/null 2>&1; then
+            echo "::error::llvm-symbolizer is not on PATH"
+            exit 1
+          fi
+
+          # halt_on_error makes a UBSan report fail the test, as ASan's and
+          # LSan's reports already do.
+          if [ "${{ matrix.sanitizer }}" = "address" ]; then
+            {
+              echo "ASAN_OPTIONS=detect_leaks=1"
+              echo "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
+            } >> "$GITHUB_ENV"
+          fi
+
+          cat > run_test.sh <<'RUNNER'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          t="$1"
+
+          if [ ! -x "build/bin/$t" ]; then
+            echo "::error::$t was not built"
+            echo "- \`$t\`: **not built**" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 1
+          fi
+
+          ( cd build/bin && timeout 600 "./$t" )
+          rc=$?
+
+          if [ "$rc" -eq 0 ]; then
+            echo "- \`$t\`: pass" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          else
+            echo "- \`$t\`: **FAIL** (exit $rc)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            echo "::error::$t failed with exit $rc"
+          fi
+          exit $rc
+          RUNNER
+          chmod +x run_test.sh
+          echo "### ${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test Requester
+        shell: bash
+        run: ./run_test.sh test_spdm_requester
+
+      - name: Test Responder
+        shell: bash
+        run: ./run_test.sh test_spdm_responder
+
+      - name: Test Common
+        shell: bash
+        run: ./run_test.sh test_spdm_common
+
+      - name: Test SPDM Crypt
+        shell: bash
+        run: ./run_test.sh test_spdm_crypt
+
+      - name: Test Crypt
+        if: matrix.sanitizer != 'memory'
+        shell: bash
+        run: ./run_test.sh test_crypt
+
+      - name: Test Secured Message
+        shell: bash
+        run: ./run_test.sh test_spdm_secured_message
+
+      - name: Test Transport
+        shell: bash
+        run: ./run_test.sh test_spdm_transport
+
+      # As in the posix family, generated from the job's own variables so that
+      # it cannot drift from what ran.
+      - name: Generate reproducer
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p repro
+
+          ccfile=""
+          if [ -d build/CMakeFiles ]; then
+            ccfile=$(find build/CMakeFiles -name CMakeCCompiler.cmake -print -quit)
+          fi
+          cid=$(sed -n 's/^set(CMAKE_C_COMPILER_ID "\(.*\)")/\1/p' "$ccfile" 2>/dev/null || true)
+          cver=$(sed -n 's/^set(CMAKE_C_COMPILER_VERSION "\(.*\)")/\1/p' "$ccfile" 2>/dev/null || true)
+          compiler="${cid:-unknown} ${cver:-unknown}"
+          image="${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          osname=$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' || true)
+          kernel=$(uname -srm 2>/dev/null)
+          url="${{ github.server_url }}/${{ github.repository }}"
+          run_url="$url/actions/runs/${{ github.run_id }}"
+
+          # See the posix family.
+          pr="${{ github.event.pull_request.number }}"
+          if [ -n "$pr" ]; then
+            fetch_ref="git fetch origin refs/pull/$pr/merge"
+            checkout_ref="git checkout FETCH_HEAD"
+          else
+            fetch_ref=""
+            checkout_ref="git checkout ${{ github.sha }}"
+          fi
+
+          pins=$(git submodule status 2>/dev/null | awk '{print $2" "$1}' || true)
+
+          header="Reproduces: ${{ matrix.name }}
+          Run:        $run_url
+          Runner:     ubuntu-24.04 (image $image)
+          OS:         ${osname:-unknown}
+          Kernel:     ${kernel:-unknown}
+          Compiler:   $compiler
+          NOTE: this restores the source tree, not the toolchain. If the local
+                compiler differs from the one above, a non-reproduction is
+                inconclusive rather than a refutation."
+
+          f=repro/repro.sh
+          { echo "#!/usr/bin/env bash"
+            echo "$header" | sed 's/^/# /'
+            echo "set -euo pipefail"
+            echo
+            echo "git clone $url.git libspdm-repro"
+            echo "cd libspdm-repro"
+            if [ -n "$fetch_ref" ]; then echo "$fetch_ref"; fi
+            echo "$checkout_ref"
+            echo "git submodule update --init --depth 1 unit_test/cmockalib/cmocka os_stub/mbedtlslib/mbedtls"
+            if [ "${{ matrix.crypto }}" = "openssl" ]; then
+              echo "git submodule update --init --depth 1 os_stub/openssllib/openssl"
+            fi
+            echo "$pins" | sed 's/^/# pinned: /'
+            echo
+            if [ -f sanitizer.sh ]; then cat sanitizer.sh; fi
+            echo "export CFLAGS=\"${{ env.BASE_CFLAGS }} \$SAN_CFLAGS\""
+            echo 'export LDFLAGS="$SAN_LDFLAGS"'
+            echo "cmake -B build -DARCH=x64 -DTOOLCHAIN=CLANG -DTARGET=${{ matrix.target }} -DCRYPTO=${{ matrix.crypto }}"
+            echo "cmake --build build --target copy_sample_key"
+            echo "cmake --build build --parallel \"\$(getconf _NPROCESSORS_ONLN)\" --target $SAN_TESTS"
+            echo
+            if [ "${{ matrix.sanitizer }}" = "address" ]; then
+              echo "export ASAN_OPTIONS=detect_leaks=1"
+              echo "export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
+            fi
+            echo "cd build/bin"
+            for t in $SAN_TESTS; do echo "./$t"; done
+          } > "$f"
+          chmod +x "$f"
+
+          echo "$header"
+          { echo "<details><summary>Reproducer</summary>"
+            echo
+            echo '```'
+            cat "$f"
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reproducer
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repro-${{ matrix.name }}
+          path: |
+            repro/
+            build/CMakeCache.txt
+          retention-days: 14
+
+  # Single required status check, so branch protection does not have to
+  # enumerate every matrix job.
+
+  # Single required status check, so branch protection does not have to
+  # enumerate every matrix job.
+  tier1-complete:
+    name: Tier 1 complete
+    runs-on: ubuntu-latest
+    needs: [posix, windows-msvc, mingw, sanitizers]
+    if: always()
+    permissions:
+      contents: read
+      actions: read
+    env:
+      # Budgets from doc/internal/continuous_integration.md, Tier 1: total wall clock under 30
+      # minutes, worst case single job 20 minutes. Exceeding either is reported
+      # as a warning rather than a failure, because wall clock also depends on
+      # runner contention, which is not something a pull request can control.
+      MAX_RUN_MINUTES: 30
+      MAX_JOB_MINUTES: 20
+      SELF_JOB_NAME: Tier 1 complete
+    steps:
+      - name: Report timing against the budget
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # per_page=100 covers the current matrix; revisit beyond 100 jobs.
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" > run.json
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" > jobs.json
+          python3 - run.json jobs.json <<'TIMING'
+          import json, os, sys, datetime
+
+          UTC = datetime.timezone.utc
+          FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+          def ts(s):
+              return datetime.datetime.strptime(s, FMT).replace(tzinfo=UTC)
+
+
+          run = json.load(open(sys.argv[1]))
+          jobs = json.load(open(sys.argv[2]))["jobs"]
+
+          # Allow tests to pin "now"; the workflow leaves it unset.
+          now = ts(sys.argv[3]) if len(sys.argv) > 3 else datetime.datetime.now(UTC)
+
+          max_run = int(os.environ.get("MAX_RUN_MINUTES", "30"))
+          max_job = int(os.environ.get("MAX_JOB_MINUTES", "20"))
+          me = os.environ.get("SELF_JOB_NAME", "Tier 1 complete")
+
+          queue = (ts(run["run_started_at"]) - ts(run["created_at"])).total_seconds()
+          elapsed = (now - ts(run["run_started_at"])).total_seconds()
+
+          durs = [
+              ((ts(j["completed_at"]) - ts(j["started_at"])).total_seconds(), j["name"])
+              for j in jobs
+              if j.get("completed_at") and j["name"] != me
+          ]
+          slow_d, slow_n = max(durs) if durs else (0, "(none)")
+          total = sum(d for d, _ in durs)
+
+          lines = [
+              "### Tier 1 timing",
+              "",
+              "| metric | value | budget |",
+              "|---|---|---|",
+              "| wall clock | %.1f min | %d min |" % (elapsed / 60, max_run),
+              "| slowest job | %.1f min (%s) | %d min |" % (slow_d / 60, slow_n, max_job),
+              "| queued before start | %.1f min | - |" % (queue / 60),
+              "| sum of job time | %.1f min | - |" % (total / 60),
+              "| jobs | %d | - |" % len(durs),
+          ]
+
+          warn = []
+          if elapsed > max_run * 60:
+              warn.append(
+                  "Tier 1 wall clock %.1f min exceeds the %d min budget in doc/internal/continuous_integration.md"
+                  % (elapsed / 60, max_run)
+              )
+          if slow_d > max_job * 60:
+              warn.append(
+                  "Job '%s' took %.1f min, over the %d min worst-case-job assumption"
+                  % (slow_n, slow_d / 60, max_job)
+              )
+
+          for w in warn:
+              print("::warning::" + w)
+              lines += ["", "> [!WARNING]", "> " + w]
+
+          print("\n".join(lines))
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a") as f:
+                  f.write("\n".join(lines) + "\n")
+          TIMING
+
+      - name: Check result
+        run: |
+          posix="${{ needs.posix.result }}"
+          msvc="${{ needs['windows-msvc'].result }}"
+          mingw="${{ needs.mingw.result }}"
+          san="${{ needs.sanitizers.result }}"
+          echo "posix=$posix windows-msvc=$msvc mingw=$mingw sanitizers=$san"
+          if [ "$posix" != "success" ] || [ "$msvc" != "success" ] || [ "$mingw" != "success" ] ||
+             [ "$san" != "success" ]; then
+            echo "::error::Tier 1 did not pass (posix=$posix windows-msvc=$msvc mingw=$mingw sanitizers=$san)"
+            exit 1
+          fi
+
+# ---------------------------------------------------------------------------
+# Coverage audit against doc/internal/continuous_integration.md, Tier 1.
+#
+# Platform jobs are named os-arch-toolchain-crypto-target, so every line below
+# can be re-derived from the matrix rather than trusted. Figures are job counts.
+#
+#   Platform sweep, library defaults, 28 jobs:
+#     linux-x64-gcc-mbedtls-debug          linux-x64-clang-openssl-release
+#     linux-aarch64-gcc-mbedtls-debug      macos-aarch64-clang-openssl-release
+#     linux-x64-gcc-openssl-release        linux-x64-clang-mbedtls-debug
+#     linux-aarch64-gcc-openssl-release    linux-x64-gcc-openssl-debug
+#     linux-aarch64-clang-openssl-debug    macos-aarch64-clang-mbedtls-debug
+#     linux-x64-gcc-mbedtls-release        linux-x64-clang-mbedtls-release
+#     linux-x64-clang-openssl-debug        macos-x64-clang-openssl-release
+#     windows-ia32-vs-mbedtls-debug        windows-ia32-vs-openssl-release
+#     windows-x64-vs-openssl-debug         windows-x64-vs-mbedtls-debug
+#     windows-ia32-vs-openssl-debug        windows-x64-vs-mbedtls-release
+#     windows-x64-vs-openssl-release       windows-aarch64-vs-mbedtls-debug
+#     windows-aarch64-vs-openssl-release   windows-x64-clang-openssl-debug
+#     windows-ia32-clang-mbedtls-release   windows-x64-mingw-mbedtls-release
+#     windows-x64-mingw-openssl-debug      linux-ia32-gcc-mbedtls-debug
+#
+#   Every value of every dimension is exercised:
+#     OS         Linux 12  macOS 3   Windows 13
+#     ARCH       ia32 5    x64 16    aarch64 7
+#     TOOLCHAIN  Visual Studio 9   Native GCC 7      MinGW GCC 2       CLANG 10
+#     CRYPTO     Mbed TLS 13  OpenSSL 15
+#     TARGET     Debug 15     Release 13
+#
+#   Full ARCH x CRYPTO cross, the stated exception to sparse crossing:
+#     ia32    x Mbed TLS 3   ia32    x OpenSSL 2
+#     x64     x Mbed TLS 7   x64     x OpenSSL 9
+#     aarch64 x Mbed TLS 3   aarch64 x OpenSSL 4
+#
+#   TOOLCHAIN x CRYPTO, complete:
+#     Visual Studio x Mbed TLS 4   Visual Studio x OpenSSL 5
+#     Native GCC    x Mbed TLS 4   Native GCC    x OpenSSL 3
+#     CLANG         x Mbed TLS 4   CLANG         x OpenSSL 6
+#     MinGW GCC     x Mbed TLS 1   MinGW GCC     x OpenSSL 1
+#
+#   Configuration sweep, 12 jobs on a reference platform except
+#   config-fips-openssl and config-classical-crypto, whose macro domains
+#   depend on CRYPTO, and config-binary-build, as libspdm supports binary
+#   builds only with OpenSSL:
+#     config-fips                  config-fips-openssl
+#     config-respond-if-ready-off  config-msg-log-off
+#     config-record-transcript     config-minimal-caps
+#     config-all-off               config-x509-relaxed
+#     config-shared-lib            config-classical-crypto
+#     config-binary-build          config-disable-tests
+#
+#   Extended unit tests run where their requirement is met:
+#     test_spdm_fips -> config-fips, config-fips-openssl.
+#
+#   Fuzzing seed replay, 2 jobs:
+#     fuzz-libfuzzer-mbedtls-debug   AddressSanitizer, Mbed TLS
+#     linux-x64-gcc-openssl-debug    OpenSSL, as a step of the platform job
+#
+#   Sanitizers on the library defaults, 3 jobs, Clang on Linux x64:
+#     asan-defaults           ASan, LSan, UBSan and truncation, Mbed TLS
+#     asan-defaults-openssl   ASan, LSan, UBSan and truncation, OpenSSL
+#     msan-defaults-release   MSan, Mbed TLS, Release
+#
+# ---------------------------------------------------------------------------

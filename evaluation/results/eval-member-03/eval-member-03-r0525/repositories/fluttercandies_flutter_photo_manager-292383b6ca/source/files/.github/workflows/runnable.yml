@@ -1,0 +1,253 @@
+name: Runnable (stable)
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+
+# Disable permissions for all of the available permissions
+permissions: {}
+
+jobs:
+  analyze:
+    name: Analyze on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@900f2210b1d28bbbd0bd22d17926b9e224e8f231
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: "stable"
+          cache: true
+      - name: Log Dart/Flutter versions
+        run: |
+          dart --version
+          flutter --version
+      - run: flutter doctor -v
+      - name: Prepare dependencies
+        run: flutter pub get
+      - name: Check Dart code formatting
+        run: |
+          dart format . --output=write
+          git --no-pager diff --exit-code .
+      - name: Analyze lib
+        run: flutter analyze lib
+      - name: Analyze example
+        run: flutter analyze example
+      #      - name: Analyze example_ohos
+      #        run: flutter analyze example_ohos
+      - name: Run tests
+        run: flutter test
+      - name: Dry run docs generate
+        run: dart doc --dry-run .
+        continue-on-error: true
+
+  publishable:
+    if: github.repository == 'fluttercandies/flutter_photo_manager'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@900f2210b1d28bbbd0bd22d17926b9e224e8f231
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: "stable"
+          cache: true
+      - run: flutter doctor -v
+      - name: Prepare dependencies
+        run: flutter pub get
+      - name: Copy before dry run
+        run: |
+          chmod +x ./copy_on_publish.sh
+          ./copy_on_publish.sh
+      - name: Publish dry run
+        uses: k-paxian/dart-package-publisher@8fdba1dbf624c712706281a6f91cb50b6bfc2eaf
+        with:
+          credentialJson: "MockCredentialJson"
+          accessToken: "MockAccessToken"
+          refreshToken: "MockRefreshToken"
+          flutter: true
+          dryRunOnly: true
+
+  test_android:
+    needs: analyze
+    name: Test Android build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@900f2210b1d28bbbd0bd22d17926b9e224e8f231
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          gradle-version: '9.5.1'
+          cache-disabled: true
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: "stable"
+          cache: true
+      - run: flutter doctor -v
+      - name: Cache Gradle
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+      - run: flutter pub get
+      - run: flutter build apk --release
+        name: Build apk
+        working-directory: ${{ github.workspace }}/example
+      - name: Run Android unit tests
+        run: ./gradlew photo_manager:test
+        working-directory: ${{ github.workspace }}/example/android
+      - name: Verify legacy Kotlin project
+        run: |
+          gradle -p .github/fixtures/kotlin_mode/legacy help \
+            -DphotoManager.expectedBuiltInKotlin=false \
+            -I ../../../scripts/verify_photo_manager_kotlin_mode.init.gradle
+      - name: Verify explicit built-in Kotlin project
+        run: |
+          gradle -p .github/fixtures/kotlin_mode/built_in_explicit help \
+            -DphotoManager.expectedBuiltInKotlin=true \
+            -I ../../../scripts/verify_photo_manager_kotlin_mode.init.gradle
+      - name: Verify AGP-default built-in Kotlin project
+        run: |
+          gradle -p .github/fixtures/kotlin_mode/built_in_default help \
+            -DphotoManager.expectedBuiltInKotlin=true \
+            -I ../../../scripts/verify_photo_manager_kotlin_mode.init.gradle
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: apk
+        with:
+          if-no-files-found: error
+          path: ${{ github.workspace }}/example/build/app/outputs/flutter-apk/app-release.apk
+          name: app-release-${{github.sha}}.apk
+      - name: comment url in pull request
+        uses: actions/github-script@10b53a9ec6c222bb4ce97aa6bd2b5f739696b536
+        if: |
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          ARTIFACT_URL: ${{ steps.apk.outputs.artifact-url }}
+          COMMIT_SHA: ${{ github.sha }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            github.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `Download apk from [here](${process.env.ARTIFACT_URL}) for ${process.env.COMMIT_SHA}`
+            })
+
+  test_android_on_windows:
+    needs: analyze
+    name: Test Android build on windows
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@900f2210b1d28bbbd0bd22d17926b9e224e8f231
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: "stable"
+          cache: true
+      - run: flutter doctor -v
+      - run: flutter pub get
+      - run: cd example; flutter build apk --debug
+
+  test_android_on_macos:
+    needs: analyze
+    name: Test Android build on macOS
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@900f2210b1d28bbbd0bd22d17926b9e224e8f231
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: "stable"
+          cache: true
+      - run: flutter doctor -v
+      - run: flutter pub get
+      - run: cd example; flutter build apk --debug
+
+  test_darwin:
+    needs: analyze
+    name: Test Darwin build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest]
+    steps:
+      - uses: actions/checkout@900f2210b1d28bbbd0bd22d17926b9e224e8f231
+        with:
+          persist-credentials: false
+      - name: Run Darwin unit tests
+        run: sh .github/scripts/run_darwin_unit_tests.sh
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - uses: flutter-actions/setup-flutter@18c66a64fb6f6d3338c63cabbc5cd6da395e7f1d
+        with:
+          channel: 'stable'
+          cache: true
+      - run: flutter doctor -v
+      - run: flutter pub get
+      - run: cd example; flutter build ios --no-codesign
+      - run: cd example; flutter build macos --debug
+      # With Swift Package Manager
+      - run: flutter config --enable-swift-package-manager
+      - run: flutter pub get
+      - run: cd example; flutter build ios --no-codesign
+      - run: cd example; flutter build macos --debug

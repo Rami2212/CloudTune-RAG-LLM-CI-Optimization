@@ -1,0 +1,631 @@
+name: Build and Test
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - '**'
+    tags-ignore:
+      - '**'
+
+permissions:
+  contents: read
+
+env:
+  # Forks can pull public images without configuring Docker Hub credentials.
+  HAS_DOCKERHUB_CREDENTIALS: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+
+jobs:
+  format-check:
+    name: Linting
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Validate tsconfig references
+        run: pnpm validate:tsconfig-references
+
+      - name: Check formatting
+        run: pnpm format:check
+
+  build-rust:
+    name: Rust
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+    uses: ./.github/workflows/rust.yml
+
+  test-service-container-build:
+    name: Build and Test PowerSync Service
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Login to Docker Hub
+        if: env.HAS_DOCKERHUB_CREDENTIALS == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Test Build Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          file: ./service/Dockerfile
+
+  run-core-tests:
+    name: Core Test
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+    needs: build-rust
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Node and build
+        uses: ./.github/actions/setup-node-build
+
+      - name: Test
+        run: pnpm test:core
+
+  run-core-tests-windows:
+    name: Core Test (Windows)
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+    needs: build-rust
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Node and build
+        uses: ./.github/actions/setup-node-build
+
+      - name: Test
+        run: pnpm test:core
+
+  run-jpgwire-upstream-tests:
+    name: pgwire Upstream Node Tests
+    runs-on: ubuntu-latest
+    needs: run-core-tests
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Login to Docker Hub
+        if: env.HAS_DOCKERHUB_CREDENTIALS == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Test
+        working-directory: packages/jpgwire
+        run: docker compose -f test/upstream/compose.yml up --build --abort-on-container-exit --exit-code-from node
+
+      - name: Clean up
+        if: always()
+        working-directory: packages/jpgwire
+        run: docker compose -f test/upstream/compose.yml down --volumes --remove-orphans
+
+  run-postgres-replication-tests:
+    name: Postgres Replication Test
+    runs-on: ubuntu-latest
+    needs: run-core-tests
+    env:
+      PG_STORAGE_TEST_URL: postgres://postgres:postgres@localhost:5431/powersync_storage_test
+
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres-version: [11, 12, 13, 14, 15, 16, 17, 18]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Login to Docker Hub
+        if: env.HAS_DOCKERHUB_CREDENTIALS == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Start PostgreSQL
+        run: |
+          docker run \
+            --name postgres-source \
+            --health-cmd pg_isready \
+            --health-interval 10s \
+            --health-timeout 5s \
+            --health-retries 5 \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=powersync_test \
+            -p 5432:5432 \
+            -d postgres:${{ matrix.postgres-version }} \
+            -c wal_level=logical
+
+      - name: Start PostgreSQL (Storage)
+        uses: ./.github/actions/start-postgres-storage
+        with:
+          postgres-version: ${{ matrix.postgres-version }}
+
+      - name: Start MongoDB
+        uses: ./.github/actions/start-mongodb
+
+      - name: Setup Node and build
+        uses: ./.github/actions/setup-node-build
+
+      - name: Test PostgreSQL connection CLI
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          docker exec postgres-source psql -U postgres -d powersync_test -v ON_ERROR_STOP=1 \
+            -c 'CREATE PUBLICATION powersync FOR ALL TABLES'
+          pnpm --filter @powersync/service-image exec node lib/entry.js test-connection \
+            --config-path ../modules/module-postgres/ci/test-connection.yaml | tee test-connection.log
+          grep -F 'Connection succeeded to ' test-connection.log
+
+      - name: Test Replication
+        run: pnpm --filter='./modules/module-postgres' test
+
+      - name: Test Replication Slot Failover
+        env:
+          PG_FAILOVER_TEST_IMAGE: postgres:${{ matrix.postgres-version }}
+        working-directory: modules/module-postgres
+        run: pnpm test test/src/wal_stream_failover.test.ts
+
+  run-postgres-storage-tests:
+    name: Postgres Storage Test
+    runs-on: ubuntu-latest
+    needs: run-core-tests
+    env:
+      PG_STORAGE_TEST_URL: postgres://postgres:postgres@localhost:5431/powersync_storage_test
+
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres-version: [11, 12, 13, 14, 15, 16, 17, 18]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Login to Docker Hub
+        if: env.HAS_DOCKERHUB_CREDENTIALS == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Start PostgreSQL
+        run: |
+          docker run \
+            --health-cmd pg_isready \
+            --health-interval 10s \
+            --health-timeout 5s \
+            --health-retries 5 \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=powersync_test \
+            -p 5432:5432 \
+            -d postgres:${{ matrix.postgres-version }} \
+            -c wal_level=logical
+
+      - name: Start PostgreSQL (Storage)
+        uses: ./.github/actions/start-postgres-storage
+        with:
+          postgres-version: ${{ matrix.postgres-version }}
+
+      - name: Setup Node and build
+        uses: ./.github/actions/setup-node-build
+
+      - name: Test Storage
+        run: pnpm --filter='./modules/module-postgres-storage' test
+
+  run-postgres-tests-windows:
+    name: Postgres Test (Windows)
+    runs-on: windows-latest
+    needs: run-core-tests-windows
+    env:
+      TEST_MONGO_STORAGE: false
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # Windows runners cannot run Linux containers, so this uses the PostgreSQL version preinstalled on the image (https://github.com/actions/runner-images/tree/main/images/windows)
+      - name: Start PostgreSQL
+        shell: pwsh
+        env:
+          PGUSER: postgres
+          PGPASSWORD: root
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $service = Get-Service -Name 'postgresql-x64-*' | Select-Object -First 1
+          Set-Service -Name $service.Name -StartupType Manual
+          Start-Service -Name $service.Name
+          & "$env:PGBIN\createdb" -E UTF8 -T template0 powersync_test
+          & "$env:PGBIN\createdb" -E UTF8 -T template0 powersync_storage_test
+          # Test databases do not need crash safety, and the disk on Windows runners is slow.
+          & "$env:PGBIN\psql" `
+            -c "ALTER SYSTEM SET wal_level = logical" `
+            -c "ALTER SYSTEM SET fsync = off" `
+            -c "ALTER USER postgres WITH PASSWORD 'postgres'"
+          Restart-Service -Name $service.Name
+
+      - name: Setup Node and build
+        uses: ./.github/actions/setup-node-build
+
+      - name: Test Replication
+        run: pnpm --filter "./modules/module-postgres" test
+
+      - name: Test Storage
+        run: pnpm --filter "./modules/module-postgres-storage" test
+
+  run-mysql-tests:
+    name: MySQL Test
+    runs-on: ubuntu-latest
+    needs: run-core-tests
+    env:
+      PG_STORAGE_TEST_URL: postgres://postgres:postgres@localhost:5431/powersync_storage_test
+
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql-version: [5.7, 8.0, 8.4]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Login to Docker Hub
+        if: env.HAS_DOCKERHUB_CREDENTIALS == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Start MySQL
+        run: |
+          docker run \
+          --name MySQLTestDatabase \
+          -e MYSQL_ROOT_PASSWORD=mypassword \
+          -e MYSQL_DATABASE=mydatabase \
+          -p 3306:3306 \
+          -d mysql:${{ matrix.mysql-version }} \
+          --log-bin=/var/lib/mysql/mysql-bin.log \
+          --gtid_mode=ON \
+          --enforce_gtid_consistency=ON \
+          --server-id=1
+
+      - name: Start MongoDB
+        uses: ./.github/actions/start-mongodb
+
+      - name: Start PostgreSQL (Storage)
+        uses: ./.github/actions/start-postgres-storage
+
+      - name: Setup Node and build
+        uses: ./.github/actions/setup-node-build
+
+      - name: Test MySQL connection CLI
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          pnpm --filter @powersync/service-image exec node lib/entry.js test-connection \
+            --config-path ../modules/module-mysql/ci/test-connection.yaml | tee test-connection.log
+          grep -F 'Connection succeeded to ' test-connection.log
+
+      - name: Test Replication
+        run: pnpm --filter='./modules/module-mysql' test
+
+  run-mongodb-replication-tests:
+    name: MongoDB Replication Test
+    runs-on: ubuntu-latest
+    needs: run-core-tests
+    env:
+      PG_STORAGE_TEST_URL: postgres://postgres:postgres@localhost:5431/powersync_storage_test
+
+    strategy:
+      fail-fast: false
+      matrix:
+        mongodb-version: ['7.0', '8.0', '9.0']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login to Docker Hub
+        if: env.HAS_DOCKERHUB_CREDENTIALS == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Start MongoDB
+        uses: ./.github/actions/start-mongodb
+        with:
+          mongodb-version: ${{ matrix.mongodb-version }}
+
+      - name: Start PostgreSQL (Storage)
+        uses: ./.github/actions/start-postgres-storage
+
+      - name: Setup Node and build
+        uses: ./.github/actions/setup-node-build
+
+      - name: Test MongoDB connection CLI
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          pnpm --filter @powersync/service-image exec node lib/entry.js test-connection \
+            --config-path ../modules/module-mongodb/ci/test-connection.yaml | tee test-connection.log
+          grep -F 'Connection succeeded to ' test-connection.log
+
+      - name: Test Replication
+        run: pnpm --filter='./modules/module-mongodb' test
+
+  run-convex-replication-tests:
+    name: Convex Replication Test
+    runs-on: ubuntu-latest
+    needs: run-core-tests
+    env:
+      CONVEX_DEPLOYMENT: anonymous:anonymous-module-convex
+      CONVEX_URL: http://127.0.0.1:3210
+      CONVEX_SITE_URL: http://127.0.0.1:3211
+      PG_STORAGE_TEST_URL: postgres://postgres:postgres@localhost:5431/powersync_storage_test
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Login to Docker Hub
+        if: env.HAS_DOCKERHUB_CREDENTIALS == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Start MongoDB
+        uses: ./.github/actions/start-mongodb
+
+      - name: Start PostgreSQL (Storage)
+        uses: ./.github/actions/start-postgres-storage
+
+      - name: Setup Node and build
+        uses: ./.github/actions/setup-node-build
+
+      - name: Start Convex
+        working-directory: modules/module-convex
+        run: |
+          # Start the local Convex backend in the background so the next test step can use it.
+          pnpm run dev:convex > convex-dev.log 2>&1 &
+
+          convex_pid=$!
+
+          # Wait until Convex has generated its local admin key and the schema API is responding.
+          deadline=$((SECONDS + 120))
+          while true; do
+            if ! kill -0 "$convex_pid" 2>/dev/null; then
+              status=0
+              wait "$convex_pid" || status=$?
+              echo "::error::Convex exited before becoming ready (exit code $status)."
+              cat convex-dev.log
+              exit 1
+            fi
+
+            if node --input-type=module <<'NODE'
+          import fs from "node:fs";
+          const configPath = ".convex/local/default/config.json";
+          if (!fs.existsSync(configPath)) process.exit(1);
+          try {
+            const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+            const response = await fetch("http://127.0.0.1:3210/api/json_schemas?format=json", {
+              headers: { Authorization: `Convex ${config.adminKey}` },
+              signal: AbortSignal.timeout(5000)
+            });
+            if (!response.ok) throw new Error(`Schema API returned HTTP ${response.status} ${response.statusText}`);
+          } catch (error) {
+            console.error(`Convex is not ready: ${error.message}`);
+            process.exit(1);
+          }
+          NODE
+            then
+              break
+            fi
+
+            if (( SECONDS >= deadline )); then
+              echo "::error::Convex did not become ready within 120 seconds."
+              cat convex-dev.log
+              exit 1
+            fi
+            sleep 2
+          done
+
+      - name: Test Replication
+        run: pnpm --filter='./modules/module-convex' test
+
+      - name: Test Convex connection CLI
+        timeout-minutes: 2
+        shell: bash
+        env:
+          PS_CONVEX_URL: ${{ env.CONVEX_URL }}
+        run: |
+          PS_CONVEX_DEPLOY_KEY="$(pnpm exec node -p "JSON.parse(require('node:fs').readFileSync('modules/module-convex/.convex/local/default/config.json', 'utf8')).adminKey")"
+          export PS_CONVEX_DEPLOY_KEY
+          pnpm --filter @powersync/service-image exec node lib/entry.js test-connection \
+            --config-path ../modules/module-convex/ci/test-connection.yaml | tee test-connection.log
+          grep -F 'Connection succeeded to ' test-connection.log
+
+      - name: Print Convex logs
+        if: failure()
+        working-directory: modules/module-convex
+        run: cat convex-dev.log
+
+  run-mongodb-storage-tests:
+    name: MongoDB Storage Test
+    runs-on: ubuntu-latest
+    needs: run-core-tests
+    env:
+      RUSTFS_ENDPOINT: http://127.0.0.1:9000
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+
+    strategy:
+      fail-fast: false
+      matrix:
+        mongodb-version: ['7.0', '8.0', '9.0']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login to Docker Hub
+        if: env.HAS_DOCKERHUB_CREDENTIALS == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Start MongoDB
+        uses: ./.github/actions/start-mongodb
+        with:
+          mongodb-version: ${{ matrix.mongodb-version }}
+
+      - name: Start RustFS
+        run: |
+          set -euo pipefail
+
+          docker run \
+            --name rustfs \
+            --publish 9000:9000 \
+            --env "RUSTFS_ACCESS_KEY=$RUSTFS_ACCESS_KEY" \
+            --env "RUSTFS_SECRET_KEY=$RUSTFS_SECRET_KEY" \
+            --detach \
+            rustfs/rustfs:latest \
+            /data
+
+          for i in $(seq 1 30); do
+            if curl --fail --silent "$RUSTFS_ENDPOINT/health/ready" >/dev/null; then
+              break
+            fi
+            sleep 1
+            if [ "$i" -eq 30 ]; then
+              echo "RustFS did not become ready in time"
+              docker logs rustfs
+              exit 1
+            fi
+          done
+
+          docker run \
+            --rm \
+            --network host \
+            --env "AWS_ACCESS_KEY_ID=$RUSTFS_ACCESS_KEY" \
+            --env "AWS_SECRET_ACCESS_KEY=$RUSTFS_SECRET_KEY" \
+            amazon/aws-cli:latest \
+            --endpoint-url "$RUSTFS_ENDPOINT" \
+            --region us-east-1 \
+            s3api create-bucket --bucket powersync-s3-test
+
+      - name: Setup Node and build
+        uses: ./.github/actions/setup-node-build
+      - name: Test Storage
+        run: pnpm --filter='./modules/module-mongodb-storage' test
+
+  run-mssql-tests:
+    name: MSSQL Test
+    runs-on: ubuntu-latest
+    needs: run-core-tests
+
+    env:
+      MSSQL_SA_PASSWORD: 321strong_ROOT_password
+      PG_STORAGE_TEST_URL: postgres://postgres:postgres@localhost:5431/powersync_storage_test
+
+    strategy:
+      fail-fast: false
+      matrix:
+        mssql-version: [2019, 2022, 2025]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Login to Docker Hub
+        if: env.HAS_DOCKERHUB_CREDENTIALS == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Start MSSQL
+        run: |
+          docker run \
+            --name MSSQLTestDatabase \
+            --health-cmd="/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"${{ env.MSSQL_SA_PASSWORD }}\" -Q \"SELECT 1;\" || exit 1" \
+            --health-interval 5s \
+            --health-timeout 3s \
+            --health-retries 30 \
+            -e ACCEPT_EULA=Y \
+            -e MSSQL_SA_PASSWORD=${{ env.MSSQL_SA_PASSWORD }} \
+            -e MSSQL_PID=Developer \
+            -e MSSQL_AGENT_ENABLED=true \
+            -p 1433:1433 \
+            -d mcr.microsoft.com/mssql/server:${{ matrix.mssql-version }}-latest
+
+      - name: Wait for MSSQL to accept connections
+        run: |
+          timeout 120 bash -c 'until docker inspect --format="{{.State.Health.Status}}" MSSQLTestDatabase | grep -q "healthy"; do sleep 2; done'
+
+      - name: Wait for MSSQL Server Agent to be running
+        run: |
+          timeout 120 bash -c '
+            until docker exec MSSQLTestDatabase /opt/mssql-tools18/bin/sqlcmd \
+              -C -S localhost -U sa -P "${{ env.MSSQL_SA_PASSWORD }}" \
+              -h -1 -W \
+              -Q "SELECT status_desc FROM sys.dm_server_services WHERE servicename LIKE '\''SQL Server Agent%'\'';" \
+              | grep -q "^Running$"; do
+              sleep 2
+            done'
+
+      - name: Initialize MSSQL database
+        run: |
+          docker run \
+            --rm \
+            --network host \
+            -e MSSQL_SA_PASSWORD=${{ env.MSSQL_SA_PASSWORD }} \
+            -v ${{ github.workspace }}/modules/module-mssql/ci/init-mssql.sql:/scripts/init-mssql.sql:ro \
+            mcr.microsoft.com/mssql/server:${{ matrix.mssql-version }}-latest \
+            /bin/bash -c "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"${{ env.MSSQL_SA_PASSWORD }}\" -v DATABASE=powersync -v DB_USER=sa -i /scripts/init-mssql.sql"
+
+      - name: Start MongoDB
+        uses: ./.github/actions/start-mongodb
+
+      - name: Start PostgreSQL (Storage)
+        uses: ./.github/actions/start-postgres-storage
+
+      - name: Setup Node and build
+        uses: ./.github/actions/setup-node-build
+
+      - name: Test MSSQL connection CLI
+        timeout-minutes: 2
+        shell: bash
+        env:
+          PS_MSSQL_PASSWORD: ${{ env.MSSQL_SA_PASSWORD }}
+        run: |
+          pnpm --filter @powersync/service-image exec node lib/entry.js test-connection \
+            --config-path ../modules/module-mssql/ci/test-connection.yaml | tee test-connection.log
+          grep -F 'Connection succeeded to ' test-connection.log
+
+      - name: Test Replication
+        run: pnpm --filter='./modules/module-mssql' test

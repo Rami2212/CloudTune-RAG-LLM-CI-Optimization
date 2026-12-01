@@ -1,0 +1,201 @@
+name: tests
+
+on:
+  push:
+    branches:
+      - main
+      - release-v*
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  generate-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Cleanup disk space
+        run: sudo ./hack/cleanup-github-runner-disk.sh
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: "**/*.sum"
+      - name: Install some tools
+        run: |
+          PB_REL="https://github.com/protocolbuffers/protobuf/releases"
+          PB_VER="36.2"
+          curl -LO $PB_REL/download/v$PB_VER/protoc-$PB_VER-linux-x86_64.zip
+          sudo unzip protoc-$PB_VER-linux-x86_64.zip -d /usr/local
+          rm protoc-$PB_VER-linux-x86_64.zip
+
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
+      - name: Check links on changed files
+        run: |
+          make markdown-link-check
+      - name: Verify go.mod and go.sum are clean
+        run: |
+          go mod tidy
+          if [ ! -z "$(git status --porcelain)" ]; then
+            echo "go mod tidy must be invoked and the result committed"
+            git status
+            git diff
+            exit 1
+          fi
+      - name: Verify commands help is up-to-date
+        run: |
+          make replace-commands-help
+          if [ ! -z "$(git status --porcelain)" ]; then
+            echo "replace-commands-help must be invoked and the result committed"
+            git status
+            git diff
+            exit 1
+          fi
+      - name: Verify generated source is up-to-date
+        run: |
+          make generate
+          if [ ! -z "$(git status --porcelain)" ]; then
+            echo "make generate must be invoked and the result committed"
+            git status
+            git diff
+            exit 1
+          fi
+      - name: Verify generated manifests are up-to-date
+        run: |
+          make manifests
+          if [ ! -z "$(git status --porcelain)" ]; then
+            echo "make manifests must be invoked and the result committed"
+            git status
+            git diff
+            exit 1
+          fi
+      - name: Verify generated api-docs are up-to-date
+        run: |
+          make api-docs
+          if [ ! -z "$(git status --porcelain)" ]; then
+            echo "make api-docs must be invoked and the result committed"
+            git status
+            git diff
+            exit 1
+          fi
+
+  check-webui-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: pkg/webui/ui/package.json
+      - name: Verify webui build works
+        run: |
+          make build-webui
+          pnpm --dir pkg/webui/ui lint
+          pnpm --dir pkg/webui/ui test
+
+  check-docker-images:
+    strategy:
+      matrix:
+        include:
+          - docker_platform: linux/amd64
+            goarch: amd64
+          - docker_platform: linux/arm64
+            goarch: arm64
+      fail-fast: false
+    runs-on: ubuntu-latest
+    name: check-docker-images-${{ matrix.docker_platform }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: "**/*.sum"
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v4
+      - name: Setup Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build kluctl
+        run: |
+          GOARCH=${{ matrix.goarch }} make build-bin
+      - name: Build docker images
+        run: |
+          docker build -t test-image --platform=${{ matrix.docker_platform }} .
+      - name: Test if git works inside container
+        run: |
+          # test if the git binary is still working, which keep breaking due to wolfi-base updates being missed
+          # If you see this failing, it's time to upgrade the base image in Dockerfile...
+          docker run --platform=${{ matrix.docker_platform }} --rm -i --entrypoint=/bin/sh test-image -c "cd && git clone https://github.com/kluctl/kluctl.git"
+      - name: Test if binary can be executed inside Github actions
+        if: matrix.goarch == 'amd64'
+        run: |
+          cd install/controller
+          ../../bin/kluctl render --offline-kubernetes
+
+  tests:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            run_unit_tests: false
+            run_e2e_non_gitops: true
+            run_e2e_gitops: false
+            name: ubuntu-non-gitops
+          - os: ubuntu-22.04
+            run_unit_tests: true
+            run_e2e_non_gitops: false
+            run_e2e_gitops: true
+            name: ubuntu-gitops
+          - os: macos-26
+            run_unit_tests: true
+            # only run e2e tests on branches
+            run_e2e_non_gitops: ${{ github.event_name != 'pull_request' }}
+            run_e2e_gitops: ${{ github.event_name != 'pull_request' }}
+            name: macos
+          - os: windows-2022
+            run_unit_tests: true
+            run_e2e_non_gitops: true
+            run_e2e_gitops: false # never run gitops tests on windows
+            name: windows
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    name: tests-${{ matrix.name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Cleanup disk space (non-windows)
+        run: sudo ./hack/cleanup-github-runner-disk.sh
+        if: matrix.name != 'windows'
+      - name: Cleanup disk space (windows)
+        run: ./hack/cleanup-github-runner-disk.sh
+        shell: bash
+        if: matrix.name == 'windows'
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: "**/*.sum"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Run unit and lib tests
+        if: matrix.run_unit_tests
+        shell: bash
+        run: |
+          make test-unit test-lib
+      - name: Run e2e-non-gitops tests
+        if: matrix.run_e2e_non_gitops
+        shell: bash
+        run: |
+          make test-e2e-non-gitops
+      - name: Run e2e-gitops tests
+        if: matrix.run_e2e_gitops
+        shell: bash
+        run: |
+          make test-e2e-gitops
