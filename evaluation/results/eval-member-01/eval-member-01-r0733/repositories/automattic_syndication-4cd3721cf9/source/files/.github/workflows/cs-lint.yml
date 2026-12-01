@@ -1,0 +1,115 @@
+name: CS & Lint
+
+on:
+  # Run on all pushes and on all pull requests.
+  # Prevent the "push" build from running when there are only irrelevant changes.
+  push:
+    paths-ignore:
+      - "**.md"
+  pull_request:
+  # Allow manually triggering the workflow.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Cancels all previous workflow runs for the same branch that have not yet completed.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checkcs:
+    name: "Basic CS and QA checks"
+    runs-on: ubuntu-latest
+
+    env:
+      XMLLINT_INDENT: "	"
+
+    steps:
+      - name: Setup PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: "latest"
+          coverage: none
+          tools: cs2pr
+
+      # Show PHP lint violations inline in the file diff.
+      # @link https://github.com/marketplace/actions/xmllint-problem-matcher
+      - name: Register PHP lint violations to appear as file diff comments
+        uses: korelstar/phplint-problem-matcher@cb2b753750ec7bf13a7cde0a476df8c5605bdfb1 # v1.2.0
+
+      # Show XML violations inline in the file diff.
+      # @link https://github.com/marketplace/actions/xmllint-problem-matcher
+      - name: Register XML violations to appear as file diff comments
+        uses: korelstar/xmllint-problem-matcher@dd2ad21bd8a2de0187cb621419537f345e7e509c # v1.3.0
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Needed so the PR base commit is present for the changed-line diff below.
+          fetch-depth: 0
+
+      # Validate the composer.json file.
+      # @link https://getcomposer.org/doc/03-cli.md#validate
+      - name: Validate Composer installation
+        run: composer validate --no-check-all
+
+      # Install dependencies and handle caching in one go.
+      # @link https://github.com/marketplace/actions/install-composer-dependencies
+      - name: Install Composer dependencies
+        uses: ramsey/composer-install@65e4f84970763564f46a70b8a54b90d033b3bdda # 4.0.0
+
+      # Lint PHP.
+      - name: Lint PHP against parse errors
+        run: composer lint-ci | cs2pr
+
+      # Needed as runs-on: system doesn't have xml-lint by default.
+      # @link https://github.com/marketplace/actions/xml-lint
+      - name: Lint phpunit.xml.dist
+        uses: ChristophWurst/xmllint-action@7c54ff113fc0f6d4588a15cb4dfe31b6ecca5212 # v1.2.1
+        with:
+          xml-file: ./phpunit.xml.dist
+          xml-schema-file: ./vendor/phpunit/phpunit/phpunit.xsd
+
+      # Check the code-style consistency of the lines this pull request changes.
+      #
+      # The plugin carries a backlog of pre-existing violations, none of them
+      # auto-fixable and some only resolvable by renaming public hooks, which is
+      # why the whole-repo PHPCS steps that used to live here sat commented out.
+      # phpcs-changed reports only violations that the change itself introduces,
+      # which holds new work to the standard without requiring the backlog be
+      # cleared first.
+      #
+      # Keep the constraint at ^3.1 or later. On this repository 3.0.x reports
+      # nothing and exits 0 whatever it is given: it batches its PHPCS calls
+      # through a temporary directory and looks results up by the absolute path
+      # it wrote, but PHPCS keys its JSON by a path with the leading slash
+      # stripped (and symlinks resolved), so every lookup misses. 3.1.0 reports
+      # correctly. A pull request that changes no PHP files skips this step, so
+      # a green run on a bump of this package proves nothing: plant a violation
+      # and check it is reported before lowering or loosening the constraint.
+      - name: Determine changed PHP files
+        id: changed
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git diff --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" -- '*.php' > changed-php-files.txt
+          echo "count=$(wc -l < changed-php-files.txt | tr -d ' ')" >> "$GITHUB_OUTPUT"
+          cat changed-php-files.txt
+
+      - name: Check PHP code style on changed lines
+        if: github.event_name == 'pull_request' && steps.changed.outputs.count != '0'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          xargs vendor/bin/phpcs-changed --git --git-base "$BASE_SHA" \
+            --report checkstyle < changed-php-files.txt > phpcs-report.xml
+
+      - name: Show PHPCS results in PR
+        if: github.event_name == 'pull_request' && steps.changed.outputs.count != '0'
+        run: cs2pr --graceful-warnings ./phpcs-report.xml

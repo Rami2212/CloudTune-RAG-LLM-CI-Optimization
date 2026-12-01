@@ -1,0 +1,214 @@
+# Continuous Integration (CI) to Build & Test & Coverage & Lint.
+# ~~
+name: CI
+on:
+  pull_request:
+    branches: [ master, '**' ]
+  push:
+    branches: [ master ]
+
+env:
+  ACTIONS_ALLOW_UNSECURE_COMMANDS: true
+
+jobs:
+  validate:
+    name: Validate Code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: corretto
+          java-version: '11'
+          cache: 'sbt'
+
+      - name: Set up sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Validate Code
+        run: sbt validateCode
+
+  build:
+    name: Build & Test
+    needs: [ validate ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    strategy:
+      fail-fast: true
+      matrix:
+        # each Scala line runs its own aggregate (build.sbt, ci_*): the root mixes lines
+        # coverage where the scoverage runtime is published for the line (not 3.2.2: its Scala 3
+        # runtime is built with 3.3, which 3.2.2 cannot read)
+        include:
+          - scala: '2.12.18'
+            line: 'ci_scala212'
+            task: 'testWithCoverage'
+          - scala: '2.13.18'
+            line: 'ci_scala213'
+            task: 'testWithCoverage'
+          - scala: '3.2.2'
+            line: 'ci_scala3'
+            task: 'test'
+          - scala: '3.3.8'
+            line: 'ci_scala33'
+            task: 'testWithCoverage'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'corretto'
+          java-version: '11'
+          cache: 'sbt'
+
+      - name: Set up sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Build & Test
+        run: sbt ++${{ matrix.scala }} "project ${{ matrix.line }}" clean ${{ matrix.task }}
+
+      # scoverage writes a report per module (<module>/target/scala-<binary>/scoverage-report)
+      - name: Upload coverage reports
+        if: matrix.task == 'testWithCoverage'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report-${{ matrix.scala }}
+          path: '**/target/scala-*/scoverage-report/'
+          if-no-files-found: error
+
+  engine-matrix:
+    name: Engine Matrix
+    needs: [ validate ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # every stream module's specs on each engine x consumer (openai-matrix/*, build.sbt)
+        include:
+          - scala: '2.12.18'
+            line: 'ci_matrix212'
+          - scala: '2.13.18'
+            line: 'ci_matrix213'
+          - scala: '3.2.2'
+            line: 'ci_matrix3'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'corretto'
+          java-version: '11'
+          cache: 'sbt'
+
+      - name: Set up sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Engine x consumer matrix
+        run: sbt ++${{ matrix.scala }} "project ${{ matrix.line }}" test
+
+  scala3-consumer:
+    name: Scala 3 Consumer
+    needs: [ validate ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'corretto'
+          java-version: '11'
+          cache: 'sbt'
+
+      - name: Set up sbt
+        uses: sbt/setup-sbt@v1
+
+      # the Scala 3 artifacts published to a private Ivy home, consumed from Scala 3.2.2 (Akka)
+      # and 3.3 (Pekko, fs2, ZIO): the migration snippets with -Werror, a stream per consumer
+      - name: Publish locally, compile and run the consumers
+        run: ./it/scala3-consumer/run.sh
+
+  optional-build:
+    name: Build (Optional)
+    continue-on-error: ${{ matrix.experimental }}
+    needs: [ validate ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    strategy:
+      fail-fast: true
+      matrix:
+        distribution: [ 'corretto' ]
+        jdk: [ '11' ]
+        # 3.2.2 is not repeated here: Build & Test runs it uninstrumented, the same build
+        scala: [ '2.12.18', '2.13.18' ]
+        experimental: [ false ]
+        include:
+          - scala: '2.12.18'
+            line: 'ci_scala212'
+          - scala: '2.13.18'
+            line: 'ci_scala213'
+          - jdk: '17'
+            distribution: 'corretto'
+            scala: '2.13.18'
+            line: 'ci_scala213'
+            experimental: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: ${{ matrix.distribution }}
+          java-version: ${{ matrix.jdk }}
+          cache: 'sbt'
+
+      - name: Set up sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Perform Build / Test
+        run: sbt ++${{ matrix.scala }} "project ${{ matrix.line }}" clean compile test
+
+  #  coverage:
+  #    name: Coverage Report
+  #    if: ${{ github.event.pull_request }}
+  #    needs: [ build ]
+  #    runs-on: ubuntu-latest
+  #    steps:
+  #      - uses: actions/download-artifact@v3
+  #        with:
+  #          name: cobertura.xml
+  #
+  #      - name: Analyzing coverage report
+  #        uses: 5monkeys/cobertura-action@master
+  #        with:
+  #          path: cobertura.xml
+  #          only_changed_files: true
+  #          fail_below_threshold: true
+  #          show_missing: true
+  #          show_line: true
+  #          show_branch: true
+  #          show_class_names: true
+  #          link_missing_lines: true
+  #          minimum_coverage: 75
+
+  ready-to-merge:
+    name: Ready to Merge
+    if: ${{ github.event.pull_request }}
+    needs: [ optional-build ]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Ready to merge.'

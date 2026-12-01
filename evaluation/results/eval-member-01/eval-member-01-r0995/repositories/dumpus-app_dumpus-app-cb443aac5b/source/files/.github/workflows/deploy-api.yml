@@ -1,0 +1,215 @@
+name: deploy-api
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "api/**"
+      # The worker image builds dumpus-processor from processor/.
+      - "processor/**"
+      - ".github/workflows/deploy-api.yml"
+      - "!api/docs/**"
+      - "!api/infra/**"
+      - "!api/**.md"
+      - "!processor/**.md"
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Override image tag (defaults to git sha)"
+        required: false
+
+# Merges close together must not deploy in parallel, or an older commit can
+# finish last and win. Queued runs collapse to the newest.
+concurrency:
+  group: deploy-api
+  cancel-in-progress: false
+
+permissions:
+  id-token: write # GitHub OIDC
+  contents: read
+
+env:
+  AWS_REGION: eu-west-1
+  ECR_LAMBDA_REPO: dumpus-prod-lambda
+  ECR_WORKER_REPO: dumpus-prod-worker
+  API_FUNCTION: dumpus-prod-api
+  FORWARDER_FUNCTION: dumpus-prod-forwarder
+  WORKER_TASK_FAMILY: dumpus-prod-worker
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve image tag
+        id: meta
+        run: |
+          if [ -n "${{ inputs.image_tag }}" ]; then
+            tag="${{ inputs.image_tag }}"
+          else
+            tag="${GITHUB_SHA::12}"
+          fi
+          echo "image_tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_API_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build & push Lambda image (api + forwarder)
+        uses: docker/build-push-action@v7
+        with:
+          context: api
+          file: api/Dockerfile.lambda
+          # Dockerfile.lambda reads PackageVersion from this named context.
+          build-contexts: processor=processor
+          push: true
+          # Lambda only runs amd64 unless the function is configured for arm64.
+          platforms: linux/amd64
+          provenance: false
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_LAMBDA_REPO }}:${{ steps.meta.outputs.image_tag }}
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_LAMBDA_REPO }}:latest
+          cache-from: type=gha,scope=lambda
+          cache-to: type=gha,scope=lambda,mode=max
+
+      - name: Build & push worker image (Fargate)
+        uses: docker/build-push-action@v7
+        with:
+          context: api
+          file: api/Dockerfile.worker
+          # Dockerfile.worker copies processor/ from this named context.
+          build-contexts: processor=processor
+          push: true
+          platforms: linux/amd64
+          provenance: false
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_WORKER_REPO }}:${{ steps.meta.outputs.image_tag }}
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_WORKER_REPO }}:latest
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,scope=worker,mode=max
+
+      # Before the API, which announces the new processor version once it rolls:
+      # a reprocess it accepts must not reach a worker that makes the old one.
+      - name: Register new worker task definition revision
+        id: worker
+        env:
+          IMAGE_URI: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_WORKER_REPO }}:${{ steps.meta.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          # Pull the active revision, swap in the new image, register a new
+          # revision. ECS resolves task family → latest revision on each
+          # runTask call, so no further wiring is needed.
+          aws ecs describe-task-definition \
+            --task-definition "$WORKER_TASK_FAMILY" \
+            --query 'taskDefinition' \
+            > /tmp/td.json
+          jq --arg img "$IMAGE_URI" '
+            .containerDefinitions[0].image = $img
+            | {
+                family,
+                taskRoleArn,
+                executionRoleArn,
+                networkMode,
+                containerDefinitions,
+                requiresCompatibilities,
+                cpu,
+                memory,
+                ephemeralStorage,
+                runtimePlatform
+              }
+            | with_entries(select(.value != null))
+          ' /tmp/td.json > /tmp/td-new.json
+          arn=$(aws ecs register-task-definition \
+            --cli-input-json file:///tmp/td-new.json \
+            --query taskDefinition.taskDefinitionArn \
+            --output text)
+          echo "task_definition=$arn" >> "$GITHUB_OUTPUT"
+
+      # Before the new code goes live, so a failure stops the deploy here.
+      # PostgreSQL is in private subnets, so this is a task of the revision
+      # above, with `migrate` as the argument of the worker's entrypoint.
+      - name: Run database migrations
+        env:
+          TASK_DEFINITION: ${{ steps.worker.outputs.task_definition }}
+        run: |
+          set -euo pipefail
+          network=$(aws lambda get-function-configuration \
+            --function-name "$FORWARDER_FUNCTION" \
+            --query Environment.Variables)
+          cluster=$(jq -r .ECS_CLUSTER <<<"$network")
+          container=$(jq -r .ECS_CONTAINER_NAME <<<"$network")
+          subnets=$(jq -r .ECS_SUBNETS <<<"$network")
+          security_groups=$(jq -r .ECS_SECURITY_GROUPS <<<"$network")
+          task=$(aws ecs run-task \
+            --cluster "$cluster" \
+            --launch-type FARGATE \
+            --task-definition "$TASK_DEFINITION" \
+            --network-configuration "awsvpcConfiguration={subnets=[$subnets],securityGroups=[$security_groups],assignPublicIp=DISABLED}" \
+            --overrides "$(jq -n --arg name "$container" '{containerOverrides: [{name: $name, command: ["migrate"]}]}')" \
+            --query 'tasks[0].taskArn' \
+            --output text)
+          if [ "$task" = "None" ]; then
+            echo "::error::The migration task didn't start."
+            exit 1
+          fi
+          aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"
+          aws logs get-log-events \
+            --log-group-name "/aws/ecs/$WORKER_TASK_FAMILY" \
+            --log-stream-name "task/$container/${task##*/}" \
+            --query 'events[].message' \
+            --output text | tr '\t' '\n' || true
+          code=$(aws ecs describe-tasks \
+            --cluster "$cluster" \
+            --tasks "$task" \
+            --query 'tasks[0].containers[0].exitCode' \
+            --output text)
+          if [ "$code" != "0" ]; then
+            echo "::error::The migrations failed with exit code $code, so the new code isn't live."
+            exit 1
+          fi
+
+      - name: Update Lambdas
+        env:
+          IMAGE_URI: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_LAMBDA_REPO }}:${{ steps.meta.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          for fn in "${API_FUNCTION}" "${FORWARDER_FUNCTION}"; do
+            echo "::group::Updating $fn"
+            aws lambda update-function-code \
+              --function-name "$fn" \
+              --image-uri "$IMAGE_URI" \
+              --publish \
+              > /dev/null
+            aws lambda wait function-updated --function-name "$fn"
+            echo "::endgroup::"
+          done
+
+      # `/health` doesn't touch PostgreSQL. The status of a made-up package does,
+      # so it fails when the code reads a column the database doesn't have yet.
+      - name: Smoke test API
+        run: |
+          set -euo pipefail
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" https://api.dumpus.app/health || echo "000")
+            status=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer smoke-test" \
+              "https://api.dumpus.app/process/$(printf smoke-test | md5sum | cut -d' ' -f1)/status" || echo "000")
+            if [ "$code" = "200" ] && [ "$status" = "200" ]; then
+              echo "API healthy"
+              exit 0
+            fi
+            echo "attempt $i: $code, $status, retrying..."
+            sleep 5
+          done
+          echo "API never returned 200" >&2
+          exit 1

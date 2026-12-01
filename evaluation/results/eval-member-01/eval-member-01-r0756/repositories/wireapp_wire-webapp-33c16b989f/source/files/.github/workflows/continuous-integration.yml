@@ -1,0 +1,443 @@
+---
+name: Continuous integration
+
+on:
+  pull_request:
+    # we want to run the continuous integration on every pull request targetting those branches
+    branches: [main, release/*, maintenance/*]
+
+  merge_group:
+    branches: [main, release/*, maintenance/*]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  workflow-security:
+    runs-on: ubuntu-26.04
+    name: Workflow security analysis
+    permissions:
+      actions: read # required by zizmor online audits in private repositories
+      contents: read # required for actions/checkout to read the workflow source
+      security-events: write # required by zizmor-action to upload SARIF to code scanning
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run zizmor
+        id: zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          inputs: .github/workflows/continuous-integration.yml
+          version: 1.25.2
+          persona: pedantic
+          min-severity: informational
+          min-confidence: low
+          config: .github/zizmor.yml
+
+      - name: Fail if zizmor reported findings
+        env:
+          sarifFilePath: ${{ steps.zizmor.outputs.output-file }}
+        run: |
+          findingsCount="$(jq '[.runs[].results[]] | length' "$sarifFilePath")"
+          echo "zizmor findings: $findingsCount"
+          test "$findingsCount" -eq 0
+
+  git-lfs-binary-files:
+    runs-on: ubuntu-26.04
+    name: Verify Git LFS binary pointers
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify Git LFS binary pointers
+        uses: ./.github/actions/verify-git-lfs-files
+
+  generated-artifacts:
+    runs-on: ubuntu-26.04-arm
+    name: Generated artifacts check
+    permissions:
+      contents: read
+
+    steps:
+      # Do not set ref to github.event.pull_request.head.sha. pull request continuous integration must use the default
+      # merge commit so the workflow and checked-out files stay aligned.
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Verify sparse runtime validation entry point
+        run: bash ./tools/runtimeVerification/verifySparseRuntimeValidation.sh
+
+      - name: Install dependencies
+        run: npm clean-install && npx just setup
+
+      - name: Verify deployment CLI from clean install
+        run: |
+          published_charts_path="$(mktemp)"
+          printf '%s\n' '[]' > "${published_charts_path}"
+
+          helm_action="$(
+            ./tools/productionDistribution/runProductionDistributionCli.sh \
+              select-helm-chart \
+              --charts-path "${published_charts_path}" \
+              --image-tag "dev-test-image"
+          )"
+
+          test "${helm_action}" = 'publish'
+
+      - name: Verify generated i18n artifacts are committed
+        run: |
+          npx just translate-merge
+
+          if ! test -z "$(git status --porcelain)"; then
+            echo "Repository is not clean after generation. Run generation locally and commit the changes."
+            git status
+            exit 1
+          fi
+
+      - name: Validate translation markers
+        run: npx just translate-validate
+
+  rspack-build:
+    runs-on: ubuntu-26.04
+    name: Rspack production build
+    permissions:
+      contents: read
+    container:
+      image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+      options: --ipc=host
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm clean-install && npx just setup
+
+      - name: Build webapps and assemble the internal production server with Just
+        id: public_rspack_build
+        env:
+          WIRE_WEBAPP_BUILD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          short_commit_sha="${WIRE_WEBAPP_BUILD_COMMIT::7}"
+          expected_version="dev-${short_commit_sha}"
+          export WIRE_WEBAPP_BUILD_VERSION="${expected_version}"
+          npx just package-server-internal build-webapp-development build-webapp-public
+          echo "expected_version=${expected_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify internal server assembly
+        run: |
+          test -s apps/server/dist/index.js
+          test -s apps/server/dist/static/index.html
+          test -s apps/server/dist/version.json
+          test -s apps/server/dist/libs/wire/telemetry/embed.js
+          test -s apps/server/dist/s3/ebs.zip
+
+      - name: Run Rspack browser smoke tests
+        run: npx playwright test --config apps/webapp/playwright.rspack.config.ts
+
+      - name: Build and package public webapp with Rspack
+        env:
+          WIRE_WEBAPP_BUILD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          WIRE_WEBAPP_BUILD_VERSION: ${{ steps.public_rspack_build.outputs.expected_version }}
+        run: |
+          npx just package-server-public
+
+      - name: Verify isolated production server bundle
+        run: npx just verify-server-bundle
+
+      - name: Upload Rspack smoke diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rspack-browser-smoke-diagnostics
+          path: |
+            apps/webapp/playwright-report/rspack-smoke/
+            apps/webapp/test-results/rspack-smoke/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  type-check:
+    runs-on: ubuntu-26.04-arm
+    name: Type check
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm clean-install && npx just setup
+
+      - name: Type check
+        run: npx just type-check
+
+  lint-file-names:
+    runs-on: ubuntu-26.04-arm
+    name: Lint file names
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm clean-install && npx just setup
+
+      - name: Lint file names
+        run: npx just lint-file-names
+
+  lint:
+    runs-on: ubuntu-26.04-arm
+    name: Lint
+    permissions:
+      contents: read
+    env:
+      # Pin the comparison to the target branch commit from the event, even if the branch advances.
+      BASE_REF: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          # Keep this shallow. Git-dependent checks get the base commit explicitly in the next step.
+
+      - name: Fetch base commit for Git-dependent checks
+        run: |
+          git fetch --no-tags --depth=1 origin "${BASE_REF:?Missing event base revision}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm clean-install && npx just setup
+
+      - name: Check code duplication
+        id: duplication
+        run: npx just lint-duplication
+
+      - name: Upload duplication report
+        if: ${{ !cancelled() && steps.duplication.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: duplication-report
+          path: target/reports/duplication/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Lint repository
+        run: npx just eslint
+
+      - name: Check formatting
+        run: npx just format-check
+
+      - name: Stylelint
+        run: npx just stylesheet-lint
+
+      - name: Check circular dependencies
+        run: npx just lint-dependencies
+
+      - name: Report all circular dependencies
+        if: ${{ !cancelled() }}
+        run: npx just report-dependencies
+
+      - name: Upload circular dependency report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: circular-dependencies
+          path: target/reports/dependencies/
+          if-no-files-found: error
+          retention-days: 3
+
+  unit-tests:
+    runs-on: ubuntu-26.04-arm
+    name: Unit tests
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm clean-install && npx just setup
+
+      - name: Test
+        run: ./tools/ci/runWithNetworkIsolation.sh npx just test-ci
+
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-reports
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            target/coverage/apps/webapp
+            target/coverage/apps/server
+            target/coverage/apps/webapp/core
+            target/coverage/apps/webapp/apiClient
+            target/coverage/apps/webapp/commons
+
+  public-production-package:
+    runs-on: ubuntu-26.04
+    name: Public production package verification
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout (pull_request)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm clean-install && npx just setup
+
+      - name: Build and verify public production package
+        env:
+          WIRE_WEBAPP_BUILD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          short_commit_sha="${WIRE_WEBAPP_BUILD_COMMIT::7}"
+          expected_version="dev-${short_commit_sha}"
+          WIRE_WEBAPP_BUILD_VERSION="${expected_version}" \
+            npx just package-server-public
+
+          BUILD_ARTIFACT_PATH=apps/server/dist/s3/ebs.zip \
+          EXPECTED_COMMIT="${WIRE_WEBAPP_BUILD_COMMIT}" \
+          EXPECTED_VERSION="${expected_version}" \
+            npx just validate-build-artifact
+
+      - name: Verify extracted ZIP without installed packages
+        run: |
+          bash tools/serverPackaging/verifyBrowserArchive.sh apps/server/dist/s3/ebs.zip
+          npx just verify-server-package
+
+      - name: Build and smoke-test sparse production Docker context
+        env:
+          DOCKER_IMAGE_TAG: wire-webapp-production-ci:${{ github.run_id }}-${{ github.run_attempt }}
+          DISTRIBUTION_CONTEXT_PATH: ${{ runner.temp }}/production-docker-context
+        run: |
+          set -euo pipefail
+
+          mkdir -p \
+            "${DISTRIBUTION_CONTEXT_PATH}/apps/server"
+
+          cp -a run.sh .env.defaults "${DISTRIBUTION_CONTEXT_PATH}/"
+          cp -a apps/server/Dockerfile apps/server/dist "${DISTRIBUTION_CONTEXT_PATH}/apps/server/"
+
+          docker build \
+            "${DISTRIBUTION_CONTEXT_PATH}" \
+            --file "${DISTRIBUTION_CONTEXT_PATH}/apps/server/Dockerfile" \
+            --tag "${DOCKER_IMAGE_TAG}"
+
+          docker run --rm --entrypoint sh "${DOCKER_IMAGE_TAG}" -c '
+            set -eu
+            test -s /dist/index.js
+            test -s /dist/index.js.map
+            test -s /dist/dbs/GeoLite2-Country.mmdb
+            test ! -e /app/node_modules
+            test ! -e /dist/node_modules
+            test ! -e /app/package.json
+            test ! -e /dist/package.json
+            test -s /dist/version.json
+            test -d /dist/static
+            test -s /app/run.sh
+            test -s /dist/.env.defaults
+            grep -q "^BACKEND_NAME=" /dist/.env.defaults
+            grep -q "^BRAND_NAME=" /dist/.env.defaults
+            grep -q "^URL_ACCOUNT_BASE=" /dist/.env.defaults
+            grep -q "^BACKEND_REST=" /dist/.env.defaults
+            grep -q "^BACKEND_WS=" /dist/.env.defaults
+
+            ENFORCE_HTTPS=false NODE_PORT=8080 /bin/bash /app/run.sh &
+            server_pid=$!
+            trap "kill \"$server_pid\" 2>/dev/null || true; wait \"$server_pid\" 2>/dev/null || true" EXIT
+
+            attempt=0
+            while [ "$attempt" -lt 20 ]; do
+              if node -e "fetch(\"http://127.0.0.1:8080/version\").then(response => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"; then
+                exit 0
+              fi
+
+              attempt=$((attempt + 1))
+              sleep 1
+            done
+
+            echo "Server did not return a successful /version response within 20 seconds." >&2
+            exit 1
+          '

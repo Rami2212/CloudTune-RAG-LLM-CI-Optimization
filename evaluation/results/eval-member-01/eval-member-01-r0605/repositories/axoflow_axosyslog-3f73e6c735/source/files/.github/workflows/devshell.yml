@@ -1,0 +1,509 @@
+name: CI @ devshell
+
+on:
+  pull_request:
+  push:
+  schedule:
+    - cron: '00 21 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  general:
+    name: General
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/axoflow/axosyslog-dbld-devshell:latest
+      options: --privileged --ulimit core=-1
+
+    strategy:
+      matrix:
+        build-tool: [autotools, cmake]
+        cc: [gcc, clang]
+      fail-fast: false
+
+    steps:
+      - name: Checkout AxoSyslog source
+        uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Git safedir
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Setup environment
+        env:
+          CC: ${{ matrix.cc }}
+          BUILD_TOOL: ${{ matrix.build-tool }}
+        run: |
+          . .github/workflows/gh-tools.sh
+
+          # Setup corefiles
+          ulimit -c unlimited
+          COREFILES_DIR=/tmp/corefiles
+          mkdir ${COREFILES_DIR}
+          echo "${COREFILES_DIR}/core.%h.%e.%t" > /proc/sys/kernel/core_pattern
+
+          # Setup build time environment variables
+          PYTHONUSERBASE="${HOME}/python_packages"
+          CXX=`[ $CC = gcc ] && echo g++ || echo clang++`
+          SYSLOG_NG_INSTALL_DIR=${HOME}/install/syslog-ng
+          CONFIGURE_FLAGS="
+            --prefix=${SYSLOG_NG_INSTALL_DIR}
+            --enable-debug
+            --enable-all-modules
+            --disable-java
+            --disable-java-modules
+            --enable-ebpf
+            --enable-jit
+            --with-python=3
+            --enable-extra-warnings
+            `[ $CC = clang ] && echo '--enable-force-gnu99 --with-sanitizer=address' || true`
+          "
+          CMAKE_FLAGS="
+            -DCMAKE_BUILD_TYPE=Debug
+            -DCMAKE_C_FLAGS=-Werror
+            -DCMAKE_INSTALL_PREFIX=${HOME}/install/syslog-ng
+            -DPYTHON_VERSION=3
+            `[ $CC = clang ] && echo '-DSANITIZER=address' || true`
+          "
+
+          CMAKE_GENERATOR_FLAG=""
+          if [ "$BUILD_TOOL" = cmake ] && [ "$CC" = clang ]; then
+            CMAKE_GENERATOR_FLAG="-G Ninja"
+            CMAKE_FLAGS="$CMAKE_FLAGS
+              -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+              -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld
+              -DCMAKE_MODULE_LINKER_FLAGS=-fuse-ld=lld
+            "
+          fi
+
+          PYTEST_XDIST_AUTO_NUM_WORKERS=16
+          gh_export COREFILES_DIR PYTHONUSERBASE CC CXX SYSLOG_NG_INSTALL_DIR CONFIGURE_FLAGS CMAKE_FLAGS CMAKE_GENERATOR_FLAG PYTEST_XDIST_AUTO_NUM_WORKERS
+          gh_path "${PYTHONUSERBASE}"
+
+      - name: autogen.sh
+        if: matrix.build-tool == 'autotools'
+        run: ./autogen.sh
+
+      - name: configure
+        if: matrix.build-tool == 'autotools'
+        run: |
+          mkdir build
+          cd build
+          ../configure ${CONFIGURE_FLAGS}
+
+      - name: cmake
+        if: matrix.build-tool == 'cmake'
+        run: |
+          mkdir build
+          cd build
+          cmake ${CMAKE_GENERATOR_FLAG} ${CMAKE_FLAGS} ..
+
+      - name: build (autotools)
+        if: matrix.build-tool == 'autotools'
+        working-directory: ./build
+        run: make V=1 -j $(nproc)
+
+      - name: build (cmake)
+        if: matrix.build-tool == 'cmake'
+        working-directory: ./build
+        run: cmake --build . -j $(nproc) --verbose
+
+      - name: check (autotools)
+        id: check_autotools
+        if: matrix.build-tool == 'autotools'
+        working-directory: ./build
+        run: make V=1 check -j $(nproc) || (mkdir -p ${COREFILES_DIR} && find . -executable -a -type f | tar -cf ${COREFILES_DIR}/test-binaries.tar  --files-from=- && cat test-suite.log && false)
+
+      - name: check (cmake)
+        id: check_cmake
+        if: matrix.build-tool == 'cmake'
+        working-directory: ./build
+        run: cmake --build . -j $(nproc) --target check || (mkdir -p ${COREFILES_DIR} && find . -executable -a -type f | tar -cf ${COREFILES_DIR}/test-binaries.tar  --files-from=- && cat test-suite.log && false)
+
+      - name: install (autotools)
+        if: matrix.build-tool == 'autotools'
+        working-directory: ./build
+        run: make install -j $(nproc)
+
+      - name: install (cmake)
+        if: matrix.build-tool == 'cmake'
+        working-directory: ./build
+        run: cmake --install .
+
+      - name: Python virtualenv for syslog-ng runtime
+        run: ${SYSLOG_NG_INSTALL_DIR}/bin/syslog-ng-update-virtualenv -y
+
+      - name: Light (autotools)
+        id: light_autotools
+        if: matrix.build-tool == 'autotools'
+        working-directory: ./build
+        run: |
+          make light-self-check
+          make light-check
+
+      - name: Light (cmake)
+        id: light_cmake
+        if: matrix.build-tool == 'cmake'
+        working-directory: ./build
+        run: |
+          cmake --build . --target light-self-check
+          cmake --build . --target light-check
+
+      - name: "Artifact: test-suite.log"
+        uses: actions/upload-artifact@v7.0.1
+        if: always() && (steps.check_autotools.outcome == 'failure' || steps.check_cmake.outcome == 'failure')
+        with:
+          name: test-suite-${{ matrix.build-tool }}-${{ matrix.cc }}
+          path: $GITHUB_WORKSPACE/build/test-suite.log
+
+      - name: "Prepare artifact: light-reports"
+        id: prepare-light-reports
+        if: always() && (steps.light_autotools.outcome == 'failure' || steps.light_cmake.outcome == 'failure')
+        run: |
+          REPORTS_DIR=$GITHUB_WORKSPACE/tests/light/reports
+          cp -r ${REPORTS_DIR} /tmp/light-reports
+          find /tmp/light-reports -type p,s -print0 | xargs -0 rm -f
+          tar -cz -f /tmp/light-reports.tar.gz /tmp/light-reports
+
+      - name: "Artifact: light-reports"
+        uses: actions/upload-artifact@v7.0.1
+        if: always() && steps.prepare-light-reports.outcome == 'success'
+        with:
+          name: light-reports-${{ matrix.build-tool }}-${{ matrix.cc }}
+          path: /tmp/light-reports.tar.gz
+
+      - name: Dump corefile backtrace
+        working-directory: ${{ env.COREFILES_DIR }}
+        if: failure()
+        run: |
+          find -name "core.*syslog-ng*" -exec \
+            gdb --ex="thread apply all bt full" --ex="quit" ${SYSLOG_NG_INSTALL_DIR}/sbin/syslog-ng --core {} \;
+
+      - name: "Artifact: corefiles"
+        uses: actions/upload-artifact@v7.0.1
+        if: failure()
+        with:
+          name: corefiles-${{ matrix.build-tool }}-${{ matrix.cc }}
+          path: ${{ env.COREFILES_DIR }}
+
+      - name: "Artifact: syslog-ng binaries"
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: syslog-ng-${{ matrix.build-tool }}-${{ matrix.cc }}
+          path: ${{ env.SYSLOG_NG_INSTALL_DIR }}
+
+  distcheck:
+    name: Distcheck
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/axoflow/axosyslog-dbld-devshell:latest
+      options: --security-opt seccomp=unconfined --ulimit core=-1
+
+    steps:
+      - name: Checkout AxoSyslog source
+        uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Git safedir
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Set ENV variables
+        run: |
+          . .github/workflows/gh-tools.sh
+
+          DISTCHECK_CONFIGURE_FLAGS="
+            CFLAGS=-Werror
+            CXXFLAGS=-Werror
+            --prefix=${HOME}/install/syslog-ng
+            --with-ivykis=internal
+            --with-jsonc=system
+            --enable-tcp-wrapper
+            --enable-linux-caps
+            --enable-manpages
+            --enable-jit
+            --enable-all-modules
+            --disable-java
+            --disable-java-modules
+            --with-python=3
+          "
+
+          gh_export DISTCHECK_CONFIGURE_FLAGS
+
+      - name: autogen.sh
+        run: ./autogen.sh
+
+      - name: configure
+        run: ./configure --disable-all-modules --enable-manpages
+
+      - name: distcheck
+        run: |
+          . tests/build-log-cflags-propagation.sh
+          exec_prop_check "make distcheck -j 8 V=1"
+
+  callgrind:
+    name: Callgrind
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Find base and head commits
+        id: commits
+        run: |
+          . .github/workflows/gh-tools.sh
+
+          BASE_HEAD=$(git rev-parse HEAD^1)
+          PR_HEAD=$(git rev-parse HEAD)
+          gh_output BASE_HEAD PR_HEAD
+
+      - name: Set ENV variables
+        run: |
+          . .github/workflows/gh-tools.sh
+
+          # Setup build time environment variables
+          CONFIGURE_OPTS="
+            --prefix=/install
+            --with-linking-mode=monolithic
+            --disable-debug
+            --enable-all-modules
+            --disable-java
+            --disable-java-modules
+            --enable-ebpf
+            --with-python=3
+            --enable-extra-warnings
+            --enable-jit
+          "
+          MAKE_ARGS="-j $(nproc)"
+          DEFAULT_IMAGE=devshell
+          gh_export CONFIGURE_OPTS MAKE_ARGS DEFAULT_IMAGE
+
+      - name: Build the binaries (PR)
+        run: |
+          dbld/rules bootstrap
+          dbld/rules make-install
+
+      - name: callgrind (PR)
+        run: |
+          dbld/rules callgrind CALLGRIND_PROFILE=pr
+
+      - name: print-profile
+        run: |
+          cat dbld/build/callgrind/pr/callgrind_annotate.txt
+
+      - name: Build the binaries (BASE)
+        id: build_base
+        continue-on-error: true
+        env:
+          BASE_HEAD: ${{ steps.commits.outputs.BASE_HEAD }}
+        run: |
+          git checkout ${BASE_HEAD}
+          dbld/rules make-install
+
+      - name: callgrind (BASE)
+        if: steps.build_base.outcome == 'success'
+        run: |
+          dbld/rules callgrind CALLGRIND_PROFILE=base
+
+      - name: "Artifact: callgrind_annotate.txt"
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: callgrind_annotate.txt
+          path: dbld/build/callgrind/*/callgrind_annotate.txt
+
+      - name: Generate callgrind diff comment
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_HEAD: ${{ steps.commits.outputs.BASE_HEAD }}
+          PR_HEAD: ${{ steps.commits.outputs.PR_HEAD }}
+        run: |
+          COMMENT_FILE="${GITHUB_WORKSPACE}/callgrind-comment.json"
+          : > "${COMMENT_FILE}"
+
+          PR_ANNOTATE="dbld/build/callgrind/pr/callgrind_annotate.txt"
+          BASE_ANNOTATE="dbld/build/callgrind/base/callgrind_annotate.txt"
+
+          if ! git diff --name-only "${BASE_HEAD}" "${PR_HEAD}" | grep -v test | grep -qE '(^|/)filterx'; then
+            echo "::notice::PR does not change filterx code (excluding tests), no callgrind comment"
+            exit 0
+          fi
+
+          if [[ ! -f "${PR_ANNOTATE}" || ! -f "${BASE_ANNOTATE}" ]]; then
+            echo "::notice::Missing callgrind profile (base build may have failed), no callgrind comment"
+            exit 0
+          fi
+
+          extract_ir() {
+            grep -m1 'PROGRAM TOTALS' "$1" | grep -oE '[0-9,]+' | head -1 | tr -d ','
+          }
+
+          # Insert thousands separators, preserving a leading +/- sign.
+          group() {
+            printf '%s' "$1" | sed -E ':a;s/^([+-]?[0-9]+)([0-9]{3})/\1,\2/;ta'
+          }
+
+          BASE_IR=$(extract_ir "${BASE_ANNOTATE}")
+          PR_IR=$(extract_ir "${PR_ANNOTATE}")
+
+          if [[ -z "${BASE_IR}" || -z "${PR_IR}" ]]; then
+            echo "::notice::Could not parse instruction counts, no callgrind comment"
+            exit 0
+          fi
+
+          DIFF=$((PR_IR - BASE_IR))
+          PCT=$(awk "BEGIN { if (${BASE_IR} > 0) printf \"%+.2f\", (${DIFF} / ${BASE_IR}) * 100; else printf \"n/a\" }")
+
+          if [[ "${DIFF}" -gt 0 ]]; then
+            VERDICT='**increase**'
+          elif [[ "${DIFF}" -lt 0 ]]; then
+            VERDICT='**decrease**'
+          else
+            VERDICT='**no change**'
+          fi
+
+          BODY=$(cat <<EOF
+          #### Callgrind instruction count changes
+
+          This Pull Request changes filterx code. The filterx callgrind benchmark reports ${VERDICT} in instruction count.
+
+          | | Instructions (Ir) | Diff (Ir) | Diff (%) |
+          | --- | --- | --- | --- |
+          | base | $(group "${BASE_IR}") | 0 | 0.00% |
+          | PR | $(group "${PR_IR}") | $(group "$(printf '%+d' "${DIFF}")") | ${PCT}% |
+
+          EOF
+          )
+
+          jq -n --arg body "${BODY}" '{body: $body}' > "${COMMENT_FILE}"
+          echo "::notice::Generated callgrind comment (diff: ${DIFF} Ir, ${PCT}%)"
+
+      - name: "Artifact: callgrind comment"
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: callgrind-comment
+          path: callgrind-comment.json
+          include-hidden-files: true
+          if-no-files-found: error
+
+  style-check:
+    name: Style check
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/axoflow/axosyslog-dbld-devshell:latest
+
+    steps:
+      - name: Checkout AxoSyslog source
+        uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Git safedir
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Prepare
+        run: |
+          ./autogen.sh
+          mkdir build && cd build
+          ../configure
+
+      - name: Style check (C)
+        id: c-style-check
+        run: |
+          scripts/style-checker.sh format
+          git diff --exit-code > c-style-problems.diff || \
+            (cat c-style-problems.diff && git reset --hard HEAD && exit 1)
+
+      - name: Style check (pylib)
+        if: always()
+        working-directory: ./build
+        run: |
+          make pymodules-linters || (git reset --hard HEAD && exit 1)
+
+      - name: Style check (Light)
+        id: light-style-check
+        if: always()
+        working-directory: ./build
+        shell: bash
+        run: |
+          make light-linters || \
+            (git diff > ../light-style-problems.diff ; git reset --hard HEAD && exit 1)
+
+      - name: "Artifact: c-style-problems"
+        uses: actions/upload-artifact@v7.0.1
+        if: always() && steps.c-style-check.outcome == 'failure'
+        with:
+          name: c-style-problems
+          path: c-style-problems.diff
+
+      - name: "Artifact: light-style-problems"
+        uses: actions/upload-artifact@v7.0.1
+        if: always() && steps.light-style-check.outcome == 'failure'
+        with:
+          name: light-style-problems
+          path: light-style-problems.diff
+
+  copyright-check:
+    name: Copyright check
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/axoflow/axosyslog-dbld-devshell:latest
+      env:
+        COPYRIGHTVERBOSITY: 1
+
+    steps:
+      - name: Checkout AxoSyslog source
+        uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Git safedir
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Copyright check
+        run: tests/copyright/check.sh . .
+
+      - name: "Artifact: copyright-run.log"
+        uses: actions/upload-artifact@v7.0.1
+        if: failure()
+        with:
+          name: copyright-run.log
+          path: copyright-run.log
+
+  commits-check:
+    name: Commits check
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/axoflow/axosyslog-dbld-devshell:latest
+
+    steps:
+      - name: Checkout AxoSyslog source
+        uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Setup Git safedir
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Commits check (Pull request)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: tests/commits/check.sh origin/${BASE_REF}..HEAD
+
+      - name: Commits check (Push)
+        if: github.event_name == 'push'
+        run: tests/commits/check.sh

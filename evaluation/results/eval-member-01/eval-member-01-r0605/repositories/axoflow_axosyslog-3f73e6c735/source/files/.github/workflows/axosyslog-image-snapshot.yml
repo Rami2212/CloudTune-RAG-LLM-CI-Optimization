@@ -1,0 +1,112 @@
+name: AxoSyslog snapshot image
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        default: "linux/amd64,linux/arm64"
+      type:
+        description: 'Snapshot type'
+        required: true
+        default: 'branch'
+        type: choice
+        options:
+          - branch
+          - custom
+      custom-image-tag:
+        description: 'Custom container image tag name (only used if custom type is selected)'
+        required: false
+        type: string
+        default: 'x.y.z-custom-image-tag'
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.type || 'branch' }}-${{ inputs.custom-image-tag || '' }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    env:
+      IMAGE_NAME: "ghcr.io/${{ github.repository_owner }}/axosyslog"
+    steps:
+      - name: Determine tag
+        id: tag
+        env:
+          INPUT_TYPE: ${{ inputs.type || 'branch' }}
+          REF_NAME: ${{ github.ref_name }}
+          CUSTOM_IMAGE_TAG: ${{ inputs.custom-image-tag }}
+        run: |
+          IMAGE_NAME="$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+
+          case "$INPUT_TYPE" in
+            branch)
+              tag="dev-$REF_NAME"
+              ;;
+            custom)
+              if docker manifest inspect "${IMAGE_NAME}:${CUSTOM_IMAGE_TAG}" > /dev/null 2>&1; then
+                echo "Custom tag '${CUSTOM_IMAGE_TAG}' already exists."
+                exit 1
+              fi
+              tag="${CUSTOM_IMAGE_TAG}"
+              ;;
+          esac
+          echo "tag=${tag}" >> $GITHUB_OUTPUT
+          echo "tag=${tag}"
+  tarball:
+    name: Build tarball
+    needs: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      snapshot-version: ${{ steps.snapshot-version.outputs.SNAPSHOT_VERSION }}
+    steps:
+      - name: Checkout AxoSyslog source
+        uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Prepare docker image
+        run: ./dbld/rules cache-image-tarball
+
+      - name: Create source tarball
+        run: ./dbld/rules pkg-tarball
+
+      - name: Determine snapshot version
+        id: snapshot-version
+        run: |
+          tarball_filename="$(find dbld/build -name '*.tar.*' -printf '%f\n')"
+          tarball_name="${tarball_filename/\.tar.*}"
+          tarball_version="${tarball_name/axosyslog-}"
+          pkg_version_prefix="$(echo $tarball_version | sed -En 's|(([0-9]+\.){2}[0-9]+).*|\1|p')"
+          [ -z "$pkg_version_prefix" ] && echo "Error: tarball name contains invalid version prefix" && exit 1
+
+          pkg_version="${pkg_version_prefix}_git$(date +%Y%m%d)"
+          echo "SNAPSHOT_VERSION=${pkg_version}" >> $GITHUB_OUTPUT
+
+      - name: Store source tarball as artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: source-tarball
+          path: dbld/build/*.tar.*
+
+  publish-image:
+    permissions:
+      contents: read  # checkout source
+      packages: write  # push image to GHCR
+    uses: $/.github/workflows/axosyslog-docker.yml
+    needs: [prepare, tarball]
+    with:
+      type: snapshot
+      platforms: ${{ inputs.platforms || 'linux/amd64,linux/arm64' }}
+      snapshot-tarball-artifact: source-tarball
+      snapshot-version: ${{ needs.tarball.outputs.snapshot-version }}
+      snapshot-tags: ${{ needs.prepare.outputs.tag }}

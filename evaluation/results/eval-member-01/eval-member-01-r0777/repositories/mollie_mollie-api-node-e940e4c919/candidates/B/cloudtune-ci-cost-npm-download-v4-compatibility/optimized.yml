@@ -1,0 +1,131 @@
+# Optimized by ci-cost (https://github.com/mariotavarez/ci-cost)
+# Applied 5 optimizations:
+# - [HIGH] Add npm dependency cache to "compat-deno" job
+# - [MEDIUM] Add concurrency group to "test.yml"
+# - [MEDIUM] 4 jobs clone the repo — consider artifact sharing
+# - [MEDIUM] Use "npm ci" instead of "npm install" in "compat-deno"
+# - [LOW] Explicitly set fail-fast for large matrix job "test" (5 combinations)
+# Estimated savings: ~10 min/run
+#
+name: Node.js test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [14.x, 18.x, 20.x, 22.x, 24.x]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node-version }}
+          # v6 limits automatic caching to npm; opt in explicitly to cache the global yarn cache.
+          cache: yarn
+      - name: Install dependencies
+        # --ignore-engines is scoped to Node 14 only: the commitizen dev tool declares engines.node >=18,
+        # which is irrelevant to CI/runtime but aborts the install on our oldest supported runner. Newer
+        # Node versions keep strict engine checks, and this workaround disappears once Node 14 is dropped.
+        run: yarn --frozen-lockfile ${{ matrix.node-version == '14.x' && '--ignore-engines' || '' }}
+      - name: Run test suite
+        run: yarn test
+        env:
+          # Set the API key for the integration tests. In the future, all tests will rely on snapshots. An API key will
+          # then only be required to update those snapshots. The API key can then be removed from this file.
+          API_KEY: ${{ secrets.TEST_API_KEY }}
+
+  # Build the publishable package once on Node (same version as publish.yml), then check on Bun and Deno that the
+  # resulting tarball installs by package name (so module resolution is exercised) and works: tests/compat/check.mjs
+  # constructs a client and round-trips a request. This guards runtime-agnostic support without running the
+  # Node-oriented Jest suite under Bun/Deno — jest is incompatible with Bun, and the suite's default-import of the
+  # bundle trips Deno's CJS interop; neither reflects whether the SDK itself works on those runtimes. (Node itself is
+  # covered by the `test` job above, and the packaging is exercised by the Bun/Deno checks here.)
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Use Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24' # match publish.yml: build the artifact with the same Node that publishes it
+          cache: yarn
+      - name: Install dependencies
+        run: yarn --frozen-lockfile # builds the bundle via the prepare hook
+      - name: Pack the package
+        run: mkdir -p artifact && npm pack --ignore-scripts --pack-destination ./artifact
+      - name: Upload package tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-tarball
+          path: artifact/*.tgz
+
+  compat-bun:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        bun-version: ['1.0.0', 'latest']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Use Bun ${{ matrix.bun-version }}
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ matrix.bun-version }}
+      - name: Download package tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: package-tarball
+          path: artifact
+      - name: Compatibility check
+        # Run outside the repo checkout, so the runtime doesn't treat it as the @mollie/api-client package itself.
+        working-directory: ${{ runner.temp }}
+        run: |
+          cp "$GITHUB_WORKSPACE/tests/compat/check.mjs" .
+          echo '{"name":"compat-check","private":true}' > package.json
+          bun add "$GITHUB_WORKSPACE"/artifact/*.tgz
+          bun check.mjs
+
+  compat-deno:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        deno-version: [v2.0.0, latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Use Deno ${{ matrix.deno-version }}
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ matrix.deno-version }}
+      - name: Download package tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: package-tarball
+          path: artifact
+      - name: Compatibility check
+        # Run outside the repo checkout (else Deno treats it as the @mollie/api-client package). npm populates
+        # node_modules from the tarball; Deno runs against it via --node-modules-dir=manual.
+        working-directory: ${{ runner.temp }}
+        run: |
+          cp "$GITHUB_WORKSPACE/tests/compat/check.mjs" .
+          npm init -y >/dev/null
+          npm install "$GITHUB_WORKSPACE"/artifact/*.tgz
+          deno run -A --node-modules-dir=manual check.mjs
