@@ -1,0 +1,193 @@
+name: Publish Tagged Version to Community Operators
+
+on:
+  push:
+    tags:
+      - v1.*
+jobs:
+  publish_hco:
+    if: (github.repository == 'kubevirt/hyperconverged-cluster-operator' && !contains(github.ref, 'unstable'))
+    name: Publish HCO tagged version to community-operators
+    runs-on: ubuntu-latest
+    env:
+      QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+      QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+      REGISTRY_NAMESPACE: kubevirt
+      OPM_VERSION: v1.47.0
+      PACKAGE_DIR: "./deploy/olm-catalog/community-kubevirt-hyperconverged"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: resolve the correct branch of the tag
+        run: |
+          GIT_TAG=${{ github.ref }}
+          TAGGED_VERSION=${GIT_TAG##*/v}
+          TAGGED_MINOR_VERSION=${TAGGED_VERSION%.*}
+          if gh api repos/kubevirt/hyperconverged-cluster-operator/branches/release-${TAGGED_MINOR_VERSION} --silent 2>/dev/null; then
+            TARGET_BRANCH=release-${TAGGED_MINOR_VERSION}
+          else
+            TARGET_BRANCH=main
+          fi
+          echo "TARGET_BRANCH=${TARGET_BRANCH}" >> $GITHUB_ENV
+          echo "TAGGED_VERSION=${TAGGED_VERSION}" >> $GITHUB_ENV
+      - name: Checkout the latest code of ${{ env.TARGET_BRANCH }} branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 2
+
+      - name: add api tag
+        # This step creates a new tag, named "api/<current tag>", in order to allow consuming the
+        # api directory as a golang module, instead of importing the whole project, to prevent
+        # dependency conflicts.
+        env:
+          GH_TOKEN: ${{ secrets.HCO_BOT_TOKEN }}
+        run: |
+          GIT_TAG=${{ github.ref }}
+          TAG_NAME=${GIT_TAG##*/}
+          API_TAG="api/${TAG_NAME}"
+          API_HASH="$(gh api repos/kubevirt/hyperconverged-cluster-operator/tags --paginate --jq '.[] | select(.name=='\"${API_TAG}\"') | .commit.sha')"
+          if [[ -n "${API_HASH}" ]]; then
+            if [[ "${{ github.sha }}" == "${API_HASH}" ]]; then
+              echo "The ${API_TAG} tag already exists; nothing to do in this step"
+              exit 0
+            fi
+
+            echo "ERROR: ${API_TAG} tag already exists with different commit"
+            exit 1
+          fi
+          
+          gh api repos/kubevirt/hyperconverged-cluster-operator/git/refs \
+             -f ref="refs/tags/${API_TAG}" \
+             -f sha="${{ github.sha }}"
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Get latest version on ${{ env.TARGET_BRANCH }} branch
+        run: |
+          CSV_VERSION=$(ls -d ${PACKAGE_DIR}/*/ | sort -rV | awk "NR==1" | cut -d '/' -f 5)
+          echo "CSV_VERSION=${CSV_VERSION}" >> $GITHUB_ENV
+      - name: Build and Push Applications Images
+        env:
+          IMAGE_TAG: ${{ env.CSV_VERSION }}
+        run: |
+          make quay-login
+          IMAGE_TAG=${CSV_VERSION} make build-push-multi-arch-images
+      - name: Build Digester
+        run: |
+          (cd tools/digester && GOWORK=off go build .)
+      - name: Build Manifests for version ${{ env.CSV_VERSION }}
+        env:
+          CSV_VERSION: ${{ env.CSV_VERSION }}
+        run: |
+          export HCO_OPERATOR_IMAGE=$(tools/digester/digester --image="quay.io/kubevirt/hyperconverged-cluster-operator:${CSV_VERSION}")
+          export HCO_WEBHOOK_IMAGE=$(tools/digester/digester --image="quay.io/kubevirt/hyperconverged-cluster-webhook:${CSV_VERSION}")
+          export HCO_DOWNLOADS_IMAGE=$(tools/digester/digester --image="quay.io/kubevirt/virt-artifacts-server:${CSV_VERSION}")
+          make build-manifests
+          sed -i "/^ \+replaces:/d" ${PACKAGE_DIR}/${CSV_VERSION}/manifests/kubevirt-hyperconverged-operator.v${CSV_VERSION}.clusterserviceversion.yaml
+      - name: Get opm client
+        run: |
+          mkdir -p _out
+          wget "https://github.com/operator-framework/operator-registry/releases/download/${OPM_VERSION}/linux-amd64-opm" -O _out/opm
+          chmod +x _out/opm
+      - name: Build and Push the Index Image
+        run: |
+          export OPM=$(pwd)/_out/opm
+          ./hack/build-index-image.sh ${{ env.CSV_VERSION }}
+      - name: Run Publisher script
+        run: |
+          export TAGGED_VERSION=${{ env.TAGGED_VERSION }}
+          export TARGET_BRANCH=${{ env.TARGET_BRANCH }}
+          export HCO_BOT_TOKEN=${{ secrets.HCO_BOT_TOKEN }}
+          curl https://raw.githubusercontent.com/kubevirt/hyperconverged-cluster-operator/main/automation/publisher/publisher.sh | bash
+      - name: Prepare variables for next job
+        id: job-outputs
+        run: |
+          echo "TARGET_BRANCH=${{ env.TARGET_BRANCH }}" >> "$GITHUB_OUTPUT"
+          echo "CSV_VERSION=${{ env.CSV_VERSION }}" >> "$GITHUB_OUTPUT"
+    outputs:
+        TARGET_BRANCH: ${{ steps.job-outputs.outputs.TARGET_BRANCH }}
+        CSV_VERSION: ${{ steps.job-outputs.outputs.CSV_VERSION }}
+
+  prepare_next_version:
+    if: (github.repository == 'kubevirt/hyperconverged-cluster-operator' && !contains(github.ref, 'unstable'))
+    needs: publish_hco
+    name: Prepare Next Patch Version and open a new PR
+    runs-on: ubuntu-latest
+    env:
+      QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+      QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+      REGISTRY_NAMESPACE: kubevirt
+      OPM_VERSION: v1.47.0
+      PACKAGE_DIR: "./deploy/olm-catalog/community-kubevirt-hyperconverged"
+      TARGET_BRANCH: ${{ needs.publish_hco.outputs.TARGET_BRANCH }}
+      CSV_VERSION: ${{ needs.publish_hco.outputs.CSV_VERSION }}
+    steps:
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Checkout the latest code of ${{ env.TARGET_BRANCH }} branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: get next version
+        run: |
+          NEW_VERSION=$(./hack/get-next-version.sh "${CSV_VERSION}")
+          NEW_IMAGE_TAG="${NEW_VERSION}-unstable"
+          echo "NEW_VERSION=${NEW_VERSION}" >> $GITHUB_ENV
+          echo "NEW_IMAGE_TAG=${NEW_IMAGE_TAG}" >> $GITHUB_ENV
+
+      - name: Update version/version.go
+        env:
+          NEW_VERSION: ${{ env.NEW_VERSION }}
+        run: |
+          sed -E -i "s|^(\s+Version = \")[^\"]+\"|\1${NEW_VERSION}\"|g" version/version.go
+          git add version/version.go
+
+      - name: Build and Push Applications next version Images
+        env:
+          NEW_IMAGE_TAG: ${{ env.NEW_IMAGE_TAG }}
+        run: |
+          make quay-login
+          IMAGE_TAG=${NEW_IMAGE_TAG} make build-push-multi-arch-images
+
+      - name: run manifest for next version
+        env:
+          CSV_VERSION: ${{ env.NEW_VERSION }}
+        run: |
+          mkdir -p "${PACKAGE_DIR}/${CSV_VERSION}"
+          make build-manifests
+          VERSION_4_SED=$(echo "${CSV_VERSION}" | sed -E "s|\.|\\\\\\\\\\\.|g")
+          sed -i -E "s|(ARG VERSION=).*|\1${CSV_VERSION}|g" deploy/index-image/bundle.Dockerfile
+          sed -i -E "s|(ARG INITIAL_VERSION=).*|\1${CSV_VERSION}|g;s|(ARG INITIAL_VERSION_SED=).*|\1\"${VERSION_4_SED}\"|g" deploy/index-image/Dockerfile.bundle.ci-index-image-upgrade
+          sed -i -E "s|(ARG VERSION=).*|\1${CSV_VERSION}|g" deploy/olm-catalog/bundle.Dockerfile
+          sed -i -E "s|(ARG INITIAL_VERSION=).*|\1${CSV_VERSION}|g;s|(ARG INITIAL_VERSION_SED=).*|\1\"${VERSION_4_SED}\"|g" deploy/olm-catalog/Dockerfile.bundle.ci-index-image-upgrade
+          sed -i -E "s|(quay.io/kubevirt/hyperconverged-cluster-bundle:).*|\1${CSV_VERSION}|g" deploy/olm-catalog/community-kubevirt-hyperconverged/index-template-release.yaml
+          sed -i -E "s|(quay.io/kubevirt/hyperconverged-cluster-bundle:).*|\1${CSV_VERSION}|g" deploy/olm-catalog/community-kubevirt-hyperconverged/index-template-unstable.yaml
+          git add ./deploy/
+          echo "CHANGED=true" >> $GITHUB_ENV
+
+      - uses: peter-evans/create-pull-request@v8
+        if: ${{ env.CHANGED }}
+        with:
+          token: ${{ secrets.HCO_BOT_TOKEN }}
+          commit-message: |
+            Prepare version ${{ env.NEW_VERSION }}
+            Signed-off-by: HCO Bump Bot <noreply@github.com>
+          committer: HCO Bump Bot <noreply@github.com>
+          title: "Prepare version ${{ env.NEW_VERSION }}"
+          body: |
+            Prepare version ${{ env.NEW_VERSION }}
+            Executed by HCO Release-Bumper Bot.
+            ```release-note
+            Prepare version ${{ env.NEW_VERSION }}
+            ```
+          assignees: orenc1,nunnatsa,machadovilaca,avlitman
+          reviewers: orenc1,nunnatsa,machadovilaca,avlitman
+          branch: prepare_version_${{ env.NEW_VERSION }}
