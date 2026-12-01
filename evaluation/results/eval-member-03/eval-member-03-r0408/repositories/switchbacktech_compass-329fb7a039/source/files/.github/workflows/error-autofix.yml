@@ -1,0 +1,220 @@
+name: Error autofix
+
+# Reacts to GitHub issues that PostHog's error-tracking integration files
+# automatically (author posthog[bot]), plus an hourly sweep that feeds
+# production recurrences back into this same agent, and an hourly watchdog
+# that re-runs the merge guard on any autofix PR stuck without auto-merge.
+# See .github/prompts/error-autofix.md and
+# docs/CI-CD/error-autofix-routine.md.
+#
+# Kill switch: repo variable ERROR_AUTOFIX_ENABLED (default false/unset).
+# Mode: repo variable AUTOFIX_MODE — triage | pr | merge.
+#   triage: comment diagnosis only, no PR.
+#   pr:     open a fix PR, human merges.
+#   merge:  open a fix PR only when it meets the ship bar, and auto-merge it
+#           when the deterministic gate below agrees. No human review.
+# Manual re-runs: "Re-run jobs" on a failed run reuses the workflow file
+# snapshot from that run, so fixes to this file never apply — dispatch a
+# fresh run instead, passing the PostHog issue number. A failed agent run
+# now unsticks the autofix label and retries once on its own.
+on:
+  issues:
+    types: [opened, reopened]
+  schedule:
+    # Offset from the agent-loop hourly job so the two watchdogs do not
+    # stampede the same minute.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "GitHub issue number to (re-)run the autofix flow for. Leave blank to run the production sweep."
+        required: false
+        type: string
+      retry:
+        description: "Set by the automatic one-shot retry after an agent failure"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  sweep:
+    if: >-
+      vars.ERROR_AUTOFIX_ENABLED == 'true' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' &&
+        inputs.issue_number == ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      actions: write
+    concurrency:
+      group: error-autofix-sweep
+      cancel-in-progress: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Sweep production exceptions into autofix
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_ERRORS_WEBHOOK_URL: ${{ secrets.DISCORD_ERRORS_WEBHOOK_URL }}
+          POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}
+        run: .github/scripts/autofix-sweep.sh
+
+  pr-watchdog:
+    # Catches an autofix PR that autofix-merge-guard.sh missed: it only runs
+    # once, right after the triggering workflow run. In merge mode the
+    # watchdog runs the guard again, so it needs the same token as
+    # gate-and-merge. See docs/CI-CD/error-autofix-routine.md#pr-watchdog
+    # (PR #3655, PR #5323).
+    if: >-
+      vars.ERROR_AUTOFIX_ENABLED == 'true' &&
+      github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: error-autofix-pr-watchdog
+      cancel-in-progress: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Re-run the merge guard on stuck autofix PRs
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_LOOP_GITHUB_TOKEN || secrets.AUTOFIX_GITHUB_TOKEN }}
+          DISCORD_ERRORS_WEBHOOK_URL: ${{ secrets.DISCORD_ERRORS_WEBHOOK_URL }}
+          AUTOFIX_MODE: ${{ vars.AUTOFIX_MODE }}
+        run: .github/scripts/autofix-pr-watchdog.sh
+
+  autofix:
+    # workflow_dispatch skips the posthog[bot] author check: dispatching
+    # already requires write access, and the operator (or sweep) names the
+    # issue. Reopened issues may be sweep-created; those carry an autofix*
+    # label instead of a posthog[bot] author.
+    if: >-
+      vars.ERROR_AUTOFIX_ENABLED == 'true' &&
+      (
+        (github.event_name == 'workflow_dispatch' &&
+         inputs.issue_number != '') ||
+        (github.event_name == 'issues' &&
+         github.event.action == 'opened' &&
+         github.event.issue.user.login == 'posthog[bot]') ||
+        (github.event_name == 'issues' &&
+         github.event.action == 'reopened' &&
+         (github.event.issue.user.login == 'posthog[bot]' ||
+          contains(join(github.event.issue.labels.*.name, ','), 'autofix')))
+      )
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+      AUTOFIX_RETRY_ATTEMPT: ${{ github.event_name == 'workflow_dispatch' && inputs.retry && '1' || '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      # Required by claude-code-action's OIDC exchange: with no github_token
+      # passed (see below), it authenticates via the runner's OIDC token to
+      # mint the Claude GitHub App installation token.
+      id-token: write
+    concurrency:
+      group: error-autofix
+      cancel-in-progress: false
+    outputs:
+      proceed: ${{ steps.preflight.outputs.proceed }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Preflight guards
+        id: preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_ERRORS_WEBHOOK_URL: ${{ secrets.DISCORD_ERRORS_WEBHOOK_URL }}
+          AUTOFIX_RETRY_ATTEMPT: ${{ env.AUTOFIX_RETRY_ATTEMPT }}
+        run: .github/scripts/autofix-preflight.sh "${ISSUE_NUMBER}"
+
+      - name: Write PostHog MCP config
+        if: steps.preflight.outputs.proceed == 'true'
+        run: |
+          cat > "${RUNNER_TEMP}/posthog-mcp.json" <<EOF
+          {"mcpServers":{"posthog":{"type":"http","url":"https://mcp.posthog.com/mcp","headers":{"Authorization":"Bearer ${{ secrets.POSTHOG_PERSONAL_API_KEY }}"}}}}
+          EOF
+
+      # Deliberately does NOT pass github_token: the action mints its own
+      # Claude GitHub App installation token, whose PR/push events trigger
+      # CI (the default GITHUB_TOKEN's events do not). Without this, an
+      # agent-opened PR would sit with zero checks and never satisfy the
+      # required-status-checks gate added in Phase 3.
+      - name: Run autofix agent
+        id: agent
+        if: steps.preflight.outputs.proceed == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # posthog[bot] opens the issues. github-actions[bot] is the actor
+          # when the sweep or the one-shot retry dispatches this workflow
+          # with the default GITHUB_TOKEN; dispatching already requires
+          # write access, so this widens nothing.
+          allowed_bots: "posthog,github-actions"
+          # Scoped on purpose. The agent's output carries PostHog query
+          # results and whatever it reads out of the repo, and this repo is
+          # public, so bot-triggered runs stay redacted. But a redacted run
+          # reports API-level failures (an expired token, exhausted quota)
+          # as a bare `is_error: true` with no cause, which is undebuggable
+          # without the real message. An operator dispatching by hand already
+          # has write access, so those runs get the full output. The
+          # automatic retry is also a workflow_dispatch, so it is unredacted.
+          show_full_output: ${{ github.event_name == 'workflow_dispatch' }}
+          prompt: |
+            Read .github/prompts/error-autofix.md and follow it exactly.
+            Mode: ${{ vars.AUTOFIX_MODE }}
+            Target issue: #${{ env.ISSUE_NUMBER }}
+          claude_args: |
+            --max-turns 80
+            --allowedTools "Bash,Read,Write,Edit,Glob,Grep,mcp__posthog__*"
+            --mcp-config ${{ runner.temp }}/posthog-mcp.json
+
+      - name: Unstick failed agent
+        if: failure() && steps.agent.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_ERRORS_WEBHOOK_URL: ${{ secrets.DISCORD_ERRORS_WEBHOOK_URL }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .github/scripts/autofix-unstick.sh "${ISSUE_NUMBER}"
+
+  gate-and-merge:
+    needs: autofix
+    if: >-
+      vars.AUTOFIX_MODE == 'merge' &&
+      needs.autofix.result == 'success' &&
+      needs.autofix.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      # Uses a PAT, not GITHUB_TOKEN: the merge push must fire
+      # release-on-main.yml (see comment above), which GITHUB_TOKEN-authored
+      # events do not do. Prefers the agent-loop token: enabling auto-merge
+      # (enablePullRequestAutoMerge) needs contents:write as well as
+      # pull_requests:write, and AUTOFIX_GITHUB_TOKEN lacked it, failing every
+      # gate with "Resource not accessible by personal access token"
+      # (2026-09-06, PR #3450).
+      - name: Deterministic merge guard + enable auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_LOOP_GITHUB_TOKEN || secrets.AUTOFIX_GITHUB_TOKEN }}
+          DISCORD_ERRORS_WEBHOOK_URL: ${{ secrets.DISCORD_ERRORS_WEBHOOK_URL }}
+        run: .github/scripts/autofix-merge-guard.sh "${{ github.event.issue.number || inputs.issue_number }}"

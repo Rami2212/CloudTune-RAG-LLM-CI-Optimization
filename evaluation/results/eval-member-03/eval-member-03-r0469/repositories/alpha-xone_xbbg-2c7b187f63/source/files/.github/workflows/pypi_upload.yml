@@ -1,0 +1,791 @@
+name: Release
+
+# Wheel/sdist builds use `uv` + `uv build` (not `pixi`) so CI stays fast and uses
+# standard PyPA tooling across the OS × Python matrix. Local development uses
+# `pixi` (see CONTRIBUTING.md); Python lint in ci-rust.yml uses `pixi run -e lint`.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: "Dry run (build but don't publish)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with ci-rust.yml so releases build with the uv that CI tested.
+  UV_VERSION: "0.13.0"
+
+jobs:
+  # ════════════════════════════════════════════════════════════════════════════
+  # Detect latest Bloomberg SDK version
+  # ════════════════════════════════════════════════════════════════════════════
+  sdk-version:
+    name: Detect SDK Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.detect.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Detect latest downloadable Bloomberg C++ SDK version
+        id: detect
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          detect-only: "true"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Generate bindings once (needs libclang), consumed by build jobs
+  # ════════════════════════════════════════════════════════════════════════════
+  generate-bindings:
+    name: Generate blpapi bindings
+    needs: sdk-version
+    uses: ./.github/workflows/generate-bindings.yml
+    with:
+      sdk-version: ${{ needs.sdk-version.outputs.version }}
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Build wheels via setuptools-rust + uv (Linux x64, Windows x64) × Python
+  # ════════════════════════════════════════════════════════════════════════════
+  # 3.14t/3.15t build the free-threaded (cp314t/cp315t) wheels.
+  build:
+    name: Build (Python ${{ matrix.python }}, ${{ matrix.os }})
+    needs: [sdk-version, generate-bindings]
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t"]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          # Linux wheels build inside the manylinux_2_28 (AlmaLinux 8) container so
+          # the extension links against glibc 2.28 and installs on any x86_64
+          # distro with glibc >= 2.28 (RHEL/Alma/Rocky 8, Debian 10+, Ubuntu 20.04+).
+          - os: ubuntu-latest
+            container: ghcr.io/${{ github.repository_owner }}/xbbg-manylinux:latest
+
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    env:
+      BLPAPI_VERSION: ${{ needs.sdk-version.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # setuptools_scm needs full git history for version
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          build-warnings: warn
+
+      - name: Download pre-generated bindings
+        uses: actions/download-artifact@v8
+        with:
+          name: blpapi-bindings
+          path: ci-bindings
+
+      - name: Configure pre-generated bindings path (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          BINDINGS_PATH="$GITHUB_WORKSPACE/ci-bindings/bindings.rs"
+          test -s "$BINDINGS_PATH"
+          echo "BLPAPI_PREGENERATED_BINDINGS=$BINDINGS_PATH" >> "$GITHUB_ENV"
+
+      - name: Configure pre-generated bindings path (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bindingsPath = Join-Path $env:GITHUB_WORKSPACE "ci-bindings\bindings.rs"
+          if (-not (Test-Path $bindingsPath)) {
+            throw "Bindings artifact not found at $bindingsPath"
+          }
+          "BLPAPI_PREGENERATED_BINDINGS=$bindingsPath" >> $env:GITHUB_ENV
+
+      - name: Configure pre-generated bindings path (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          BINDINGS_PATH="$GITHUB_WORKSPACE/ci-bindings/bindings.rs"
+          test -s "$BINDINGS_PATH"
+          echo "BLPAPI_PREGENERATED_BINDINGS=$BINDINGS_PATH" >> "$GITHUB_ENV"
+
+      - name: Setup Bloomberg SDK (Linux)
+        if: runner.os == 'Linux'
+        id: sdk-linux
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          version: ${{ env.BLPAPI_VERSION }}
+          os: Linux
+
+      - name: Setup Bloomberg SDK (Windows)
+        if: runner.os == 'Windows'
+        id: sdk-windows
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          version: ${{ env.BLPAPI_VERSION }}
+          os: Windows
+
+      - name: Setup Bloomberg SDK (macOS)
+        if: runner.os == 'macOS'
+        id: sdk-macos
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          version: ${{ env.BLPAPI_VERSION }}
+          os: macOS
+
+      - name: Setup Python ${{ matrix.python }}
+        if: runner.os != 'Linux'
+        id: setup-python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+
+      # Build with the interpreter setup-python selected (free-threaded on the t
+      # legs), not whichever one uv's discovery reaches first.
+      - name: Select Python ${{ matrix.python }} for uv (macOS/Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+        run: echo "UV_PYTHON=$PYTHON_PATH" >> "$GITHUB_ENV"
+
+      # Inside the manylinux container, use its bundled interpreters instead of
+      # actions/setup-python (whose Ubuntu-built CPython needs glibc > 2.28).
+      # Free-threaded builds live beside them, e.g. /opt/python/cp314-cp314t.
+      - name: Select manylinux Python ${{ matrix.python }} (Linux)
+        if: runner.os == 'Linux'
+        env:
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          abi="cp${PYTHON_VERSION//./}"
+          PYBIN="/opt/python/${abi%t}-${abi}/bin"
+          if [ ! -x "$PYBIN/python" ]; then
+            echo "Interpreter not found at $PYBIN — available interpreters:" >&2
+            ls /opt/python >&2
+            exit 1
+          fi
+          "$PYBIN/python" --version
+          echo "UV_PYTHON=$PYBIN/python" >> "$GITHUB_ENV"
+
+      - name: Setup uv
+        # Exact tag: astral-sh/setup-uv stopped publishing moving major tags
+        # after v7, so `@v10` does not resolve.
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Check release source versions
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          uv run --no-project --isolated --python "$UV_PYTHON" \
+            python -I scripts/stamp_workspace_version.py "$RELEASE_VERSION" --check
+
+      # pyo3-xbbg enables xbbg-host/provision whose TLS stack (rustls with aws-lc-rs) compiles C code.
+      - name: Ensure CMake for aws-lc-sys (Linux container)
+        if: runner.os == 'Linux'
+        run: command -v cmake >/dev/null || dnf install -y cmake
+
+      - name: Build wheel
+        run: uv build --wheel --out-dir build-wheel/
+
+      - name: Repair Linux wheel (manylinux_2_28)
+        if: runner.os == 'Linux'
+        run: |
+          auditwheel show build-wheel/*.whl
+          auditwheel repair build-wheel/*.whl --plat manylinux_2_28_x86_64 --wheel-dir dist/ --exclude libblpapi3.so --exclude libblpapi3_64.so
+          echo "Repaired wheel:"
+          ls -la dist/*.whl
+
+      - name: Move Windows wheel to dist
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp build-wheel/*.whl dist/
+
+      - name: Move macOS wheel to dist
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist
+          cp build-wheel/*.whl dist/
+
+      # The repaired wheel's extension must link no Bloomberg library (xbbg loads the runtime at
+      # run time), and must import where none exists while xbbg names the places it looked.
+      - name: Check xbbg._core in the wheel
+        shell: bash
+        run: |
+          "$UV_PYTHON" scripts/check_native_links.py --wheel dist/*.whl
+          uv run --no-project --isolated --python "$UV_PYTHON" \
+            --with ./dist/*.whl \
+            python scripts/smoke_core_without_runtime.py
+
+      - name: Check installed wheel release versions
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        # Install the repaired artifact, not the checkout. -I also excludes
+        # PYTHONPATH and the script directory from Python's import search path.
+        run: |
+          uv run --no-project --isolated --python "$UV_PYTHON" \
+            --with packaging --with ./dist/*.whl \
+            python -I scripts/check_release_versions.py "$RELEASE_VERSION"
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.os }}-py${{ matrix.python }}
+          path: dist/*.whl
+
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Build xbbg-mcp release binaries
+  # ════════════════════════════════════════════════════════════════════════════
+  mcp-binary:
+    name: Build xbbg-mcp (${{ matrix.asset_target }})
+    needs: [sdk-version, generate-bindings]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset_target: linux-amd64
+            # Build against glibc 2.28 so the binary runs on RHEL 8-era distros.
+            container: ghcr.io/${{ github.repository_owner }}/xbbg-manylinux:latest
+          - os: macos-latest
+            asset_target: darwin-arm64
+          - os: windows-latest
+            asset_target: windows-amd64
+
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    env:
+      BLPAPI_VERSION: ${{ needs.sdk-version.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          build-warnings: warn
+
+      - name: Download pre-generated bindings
+        uses: actions/download-artifact@v8
+        with:
+          name: blpapi-bindings
+          path: ci-bindings
+
+      - name: Configure pre-generated bindings path (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          BINDINGS_PATH="$GITHUB_WORKSPACE/ci-bindings/bindings.rs"
+          test -s "$BINDINGS_PATH"
+          echo "BLPAPI_PREGENERATED_BINDINGS=$BINDINGS_PATH" >> "$GITHUB_ENV"
+
+      - name: Configure pre-generated bindings path (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bindingsPath = Join-Path $env:GITHUB_WORKSPACE "ci-bindings\bindings.rs"
+          if (-not (Test-Path $bindingsPath)) {
+            throw "Bindings artifact not found at $bindingsPath"
+          }
+          "BLPAPI_PREGENERATED_BINDINGS=$bindingsPath" >> $env:GITHUB_ENV
+
+      - name: Configure pre-generated bindings path (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          BINDINGS_PATH="$GITHUB_WORKSPACE/ci-bindings/bindings.rs"
+          test -s "$BINDINGS_PATH"
+          echo "BLPAPI_PREGENERATED_BINDINGS=$BINDINGS_PATH" >> "$GITHUB_ENV"
+
+      - name: Setup Bloomberg SDK (Linux)
+        if: runner.os == 'Linux'
+        id: sdk-linux
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          version: ${{ env.BLPAPI_VERSION }}
+          os: Linux
+
+      - name: Setup Bloomberg SDK (Windows)
+        if: runner.os == 'Windows'
+        id: sdk-windows
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          version: ${{ env.BLPAPI_VERSION }}
+          os: Windows
+
+      - name: Setup Bloomberg SDK (macOS)
+        if: runner.os == 'macOS'
+        id: sdk-macos
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          version: ${{ env.BLPAPI_VERSION }}
+          os: macOS
+
+      # xbbg-mcp enables xbbg-host/provision whose TLS stack (rustls with aws-lc-rs) compiles C code.
+      - name: Ensure CMake for aws-lc-sys (Linux container)
+        if: runner.os == 'Linux'
+        run: command -v cmake >/dev/null || dnf install -y cmake
+
+      - name: Build xbbg-mcp (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) VERSION=${GITHUB_REF#refs/tags/v} ;;
+            *) VERSION="0.0.0-dev-$(printf '%.7s' "$GITHUB_SHA")" ;;
+          esac
+          XBBG_MCP_VERSION="$VERSION" cargo build --release -p xbbg-mcp --locked
+
+      - name: Enforce glibc 2.28 floor (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/check-glibc-max.sh 2.28 target/release/xbbg-mcp
+
+      - name: Build xbbg-mcp (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF.Substring(11)
+          } else {
+            $version = "0.0.0-dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $env:XBBG_MCP_VERSION = $version
+          cargo build --release -p xbbg-mcp --locked
+
+      - name: Package xbbg-mcp (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) VERSION=${GITHUB_REF#refs/tags/v} ;;
+            *) VERSION="0.0.0-dev-$(printf '%.7s' "$GITHUB_SHA")" ;;
+          esac
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          PACKAGE_DIR="$RUNNER_TEMP/xbbg-mcp-package"
+          ASSET="xbbg-mcp-v${VERSION}-${{ matrix.asset_target }}.tar.gz"
+          rm -rf "$PACKAGE_DIR"
+          mkdir -p "$DIST_DIR" "$PACKAGE_DIR"
+          cp scripts/xbbg-mcp "$PACKAGE_DIR/xbbg-mcp"
+          cp target/release/xbbg-mcp "$PACKAGE_DIR/xbbg-mcp-real"
+          chmod +x "$PACKAGE_DIR/xbbg-mcp" "$PACKAGE_DIR/xbbg-mcp-real"
+          python3 scripts/check_native_links.py --executable "$PACKAGE_DIR/xbbg-mcp-real"
+          if find "$PACKAGE_DIR" -type f \( -name 'libblpapi*' -o -name 'blpapi3*.dll' \) | grep -q .; then
+            echo "Unexpected Bloomberg SDK file detected in MCP package payload" >&2
+            exit 1
+          fi
+          tar -czf "$DIST_DIR/$ASSET" -C "$PACKAGE_DIR" xbbg-mcp xbbg-mcp-real
+
+      - name: Package xbbg-mcp (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF.Substring(11)
+          } else {
+            $version = "0.0.0-dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $distDir = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          $packageDir = Join-Path $env:RUNNER_TEMP 'xbbg-mcp-package'
+          $asset = "xbbg-mcp-v$version-${{ matrix.asset_target }}.zip"
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+          Remove-Item -Path $packageDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
+          Copy-Item target\release\xbbg-mcp.exe (Join-Path $packageDir 'xbbg-mcp.exe')
+          python scripts/check_native_links.py --executable (Join-Path $packageDir 'xbbg-mcp.exe')
+          if ($LASTEXITCODE -ne 0) {
+            throw "xbbg-mcp.exe linked a Bloomberg runtime library"
+          }
+          $sdkFiles = Get-ChildItem -Path $packageDir -Recurse -Include 'blpapi3*.dll','libblpapi*' -File
+          if ($sdkFiles.Count -gt 0) {
+            throw "Unexpected Bloomberg SDK file detected in MCP package payload: $($sdkFiles[0].FullName)"
+          }
+          Compress-Archive -Path (Join-Path $packageDir 'xbbg-mcp.exe') -DestinationPath (Join-Path $distDir $asset) -Force
+
+      - name: Upload xbbg-mcp asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: mcp-${{ matrix.asset_target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Build xbbg-mcp MCPB bundle and registry metadata
+  # ════════════════════════════════════════════════════════════════════════════
+  mcpb-bundle:
+    name: Build xbbg-mcp MCPB bundle
+    needs: [mcp-binary]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: scripts/mcpb/package-lock.json
+
+      - name: Install and test pinned MCPB tooling
+        run: |
+          npm ci --prefix scripts/mcpb --ignore-scripts
+          npm test --prefix scripts/mcpb
+
+      - name: Download darwin xbbg-mcp asset
+        uses: actions/download-artifact@v8
+        with:
+          name: mcp-darwin-arm64
+          path: ${{ runner.temp }}/mcp-assets/darwin
+
+      - name: Download linux xbbg-mcp asset
+        uses: actions/download-artifact@v8
+        with:
+          name: mcp-linux-amd64
+          path: ${{ runner.temp }}/mcp-assets/linux
+
+      - name: Download windows xbbg-mcp asset
+        uses: actions/download-artifact@v8
+        with:
+          name: mcp-windows-amd64
+          path: ${{ runner.temp }}/mcp-assets/windows
+
+      - name: Build MCPB and registry metadata
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) VERSION=${GITHUB_REF#refs/tags/v} ;;
+            *) VERSION="0.0.0-dev-$(printf '%.7s' "$GITHUB_SHA")" ;;
+          esac
+
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          EXTRACT_DIR="$RUNNER_TEMP/mcpb-extracted"
+          DARWIN_ARCHIVE="$RUNNER_TEMP/mcp-assets/darwin/xbbg-mcp-v${VERSION}-darwin-arm64.tar.gz"
+          LINUX_ARCHIVE="$RUNNER_TEMP/mcp-assets/linux/xbbg-mcp-v${VERSION}-linux-amd64.tar.gz"
+          WINDOWS_ARCHIVE="$RUNNER_TEMP/mcp-assets/windows/xbbg-mcp-v${VERSION}-windows-amd64.zip"
+
+          mkdir -p "$DIST_DIR" "$EXTRACT_DIR/darwin" "$EXTRACT_DIR/linux" "$EXTRACT_DIR/windows"
+          tar -xzf "$DARWIN_ARCHIVE" -C "$EXTRACT_DIR/darwin" xbbg-mcp-real
+          tar -xzf "$LINUX_ARCHIVE" -C "$EXTRACT_DIR/linux" xbbg-mcp-real
+          unzip -q "$WINDOWS_ARCHIVE" xbbg-mcp.exe -d "$EXTRACT_DIR/windows"
+
+          DARWIN_BIN="$EXTRACT_DIR/darwin/xbbg-mcp-real"
+          LINUX_BIN="$EXTRACT_DIR/linux/xbbg-mcp-real"
+          WINDOWS_BIN="$EXTRACT_DIR/windows/xbbg-mcp.exe"
+          chmod 755 "$DARWIN_BIN" "$LINUX_BIN" "$WINDOWS_BIN"
+
+          python scripts/package_xbbg_mcpb.py \
+            --version "$VERSION" \
+            --darwin-arm64-bin "$DARWIN_BIN" \
+            --linux-amd64-bin "$LINUX_BIN" \
+            --windows-amd64-bin "$WINDOWS_BIN" \
+            --output-dir "$RUNNER_TEMP/mcpb"
+          scripts/mcpb/node_modules/.bin/mcpb validate "$RUNNER_TEMP/mcpb/xbbg-mcp-mcpb/manifest.json"
+          node scripts/mcpb/pack.mjs "$RUNNER_TEMP/mcpb/xbbg-mcp-mcpb" "$DIST_DIR/xbbg-mcp-v${VERSION}.mcpb"
+          scripts/mcpb/node_modules/.bin/mcpb info "$DIST_DIR/xbbg-mcp-v${VERSION}.mcpb"
+
+          MCPB_SHA256="$(shasum -a 256 "$DIST_DIR/xbbg-mcp-v${VERSION}.mcpb" | cut -d ' ' -f 1)"
+          python scripts/render_mcp_registry_server.py \
+            --version "$VERSION" \
+            --mcpb-url "https://github.com/underloam/xbbg/releases/download/v${VERSION}/xbbg-mcp-v${VERSION}.mcpb" \
+            --sha256 "$MCPB_SHA256" \
+            --output "$DIST_DIR/server.json"
+
+      - name: Upload MCPB asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: mcpb
+          path: |
+            dist/xbbg-mcp-v*.mcpb
+            dist/server.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Build standalone xbbg-sdk CLI release binaries
+  # ════════════════════════════════════════════════════════════════════════════
+  # xbbg-sdk never depends on xbbg-blpapi-sys, so it builds cleanly without
+  # Bloomberg SDK headers or pre-generated bindings.
+  sdk-cli-binary:
+    name: Build xbbg-sdk (${{ matrix.asset_target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset_target: linux-amd64
+            # Build against glibc 2.28 so the binary runs on RHEL 8-era distros.
+            container: ghcr.io/${{ github.repository_owner }}/xbbg-manylinux:latest
+          - os: macos-latest
+            asset_target: darwin-arm64
+          - os: windows-latest
+            asset_target: windows-amd64
+
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          build-warnings: warn
+
+      # xbbg-sdk/provision uses rustls with aws-lc-rs, which compiles C code with CMake.
+      - name: Ensure CMake for aws-lc-sys (Linux container)
+        if: runner.os == 'Linux'
+        run: command -v cmake >/dev/null || dnf install -y cmake
+
+      - name: Build xbbg-sdk (Unix)
+        if: runner.os != 'Windows'
+        run: cargo build --release -p xbbg-sdk --features provision --bin xbbg-sdk --locked
+
+      - name: Enforce glibc 2.28 floor (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/check-glibc-max.sh 2.28 target/release/xbbg-sdk
+
+      - name: Build xbbg-sdk (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build --release -p xbbg-sdk --features provision --bin xbbg-sdk --locked
+
+      - name: Package and smoke-test xbbg-sdk (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) VERSION=${GITHUB_REF#refs/tags/v} ;;
+            *) VERSION="0.0.0-dev-$(printf '%.7s' "$GITHUB_SHA")" ;;
+          esac
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          PACKAGE_DIR="$RUNNER_TEMP/xbbg-sdk-package"
+          EMPTY_CACHE="$RUNNER_TEMP/xbbg-sdk-empty-cache"
+          ASSET="xbbg-sdk-v${VERSION}-${{ matrix.asset_target }}.tar.gz"
+          rm -rf "$PACKAGE_DIR" "$EMPTY_CACHE"
+          mkdir -p "$DIST_DIR" "$PACKAGE_DIR" "$EMPTY_CACHE"
+          cp target/release/xbbg-sdk "$PACKAGE_DIR/xbbg-sdk"
+          chmod +x "$PACKAGE_DIR/xbbg-sdk"
+          python3 scripts/check_native_links.py --executable "$PACKAGE_DIR/xbbg-sdk"
+          "$PACKAGE_DIR/xbbg-sdk" --help >/dev/null
+          "$PACKAGE_DIR/xbbg-sdk" cpp --help >/dev/null
+          "$PACKAGE_DIR/xbbg-sdk" --installed --cache-dir "$EMPTY_CACHE" >/dev/null
+          if find "$PACKAGE_DIR" -type f \( -name 'libblpapi*' -o -name 'blpapi3*.dll' \) | grep -q .; then
+            echo "Unexpected Bloomberg SDK file detected in xbbg-sdk package payload" >&2
+            exit 1
+          fi
+          tar -czf "$DIST_DIR/$ASSET" -C "$PACKAGE_DIR" xbbg-sdk
+
+      - name: Package and smoke-test xbbg-sdk (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF.Substring(11)
+          } else {
+            $version = "0.0.0-dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $distDir = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          $packageDir = Join-Path $env:RUNNER_TEMP 'xbbg-sdk-package'
+          $emptyCache = Join-Path $env:RUNNER_TEMP 'xbbg-sdk-empty-cache'
+          $asset = "xbbg-sdk-v$version-${{ matrix.asset_target }}.zip"
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+          Remove-Item -Path $packageDir -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path $emptyCache -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $emptyCache -Force | Out-Null
+          $binPath = Join-Path $packageDir 'xbbg-sdk.exe'
+          Copy-Item target\release\xbbg-sdk.exe $binPath
+          python scripts/check_native_links.py --executable $binPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "xbbg-sdk.exe linked a Bloomberg runtime library"
+          }
+          & $binPath --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "xbbg-sdk.exe --help failed with exit code $LASTEXITCODE"
+          }
+          & $binPath cpp --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "xbbg-sdk.exe cpp --help failed with exit code $LASTEXITCODE"
+          }
+          & $binPath --installed --cache-dir $emptyCache | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "xbbg-sdk.exe --installed failed with exit code $LASTEXITCODE"
+          }
+          $sdkFiles = Get-ChildItem -Path $packageDir -Recurse -Include 'blpapi3*.dll','libblpapi*' -File
+          if ($sdkFiles.Count -gt 0) {
+            throw "Unexpected Bloomberg SDK file detected in xbbg-sdk package payload: $($sdkFiles[0].FullName)"
+          }
+          Compress-Archive -Path $binPath -DestinationPath (Join-Path $distDir $asset) -Force
+
+      - name: Upload xbbg-sdk asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdk-cli-${{ matrix.asset_target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Build source distribution
+  # ════════════════════════════════════════════════════════════════════════════
+  sdist:
+    name: Build sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # setuptools_scm needs full git history for version
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Check release source versions
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          uv run --no-project --isolated \
+            python -I scripts/stamp_workspace_version.py "$RELEASE_VERSION" --check
+
+      - name: Build sdist
+        run: uv build --sdist --out-dir dist/
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Validate release payloads do not contain Bloomberg SDK files
+  # ════════════════════════════════════════════════════════════════════════════
+  validate-release-payload:
+    name: Validate release payloads
+    needs: [build, mcp-binary, mcpb-bundle, sdk-cli-binary, sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download wheels, sdist, xbbg-mcp, MCPB, and xbbg-sdk assets
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: "{wheel-*,sdist,mcp-*,mcpb,sdk-cli-*}"
+          merge-multiple: true
+
+      - name: Reject Bloomberg SDK files in release artifacts
+        run: |
+          python - <<'PY'
+          from __future__ import annotations
+
+          from pathlib import Path
+          import sys
+          import tarfile
+          import zipfile
+
+          dist_dir = Path("dist")
+          archive_paths = sorted(path for path in dist_dir.iterdir() if path.is_file())
+          if not archive_paths:
+              raise SystemExit("No release artifacts found under dist/")
+
+          def is_forbidden(path_name: str) -> bool:
+              normalized = path_name.replace('\\', '/').lower()
+              basename = normalized.rsplit('/', 1)[-1]
+              if '/vendor/blpapi-sdk/' in f'/{normalized}':
+                  return True
+              if basename.startswith('libblpapi') or basename.startswith('blpapi3') or basename.startswith('blpapi_cpp_'):
+                  return True
+              return False
+
+          violations: list[str] = []
+          for archive_path in archive_paths:
+              if is_forbidden(archive_path.name):
+                  violations.append(f"{archive_path}: forbidden top-level artifact name")
+                  continue
+
+              archive_name = archive_path.name.lower()
+              if archive_name.endswith(('.tar.gz', '.tar.xz', '.tgz')):
+                  with tarfile.open(archive_path) as archive:
+                      for member in archive.getmembers():
+                          if is_forbidden(member.name):
+                              violations.append(f"{archive_path}: {member.name}")
+              elif archive_name.endswith(('.zip', '.whl', '.mcpb')):
+                  with zipfile.ZipFile(archive_path) as archive:
+                      for member in archive.namelist():
+                          if is_forbidden(member):
+                              violations.append(f"{archive_path}: {member}")
+
+          if violations:
+              print('Bloomberg SDK files detected in release artifacts:', file=sys.stderr)
+              for violation in violations:
+                  print(f'  - {violation}', file=sys.stderr)
+              raise SystemExit(1)
+          PY
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Publish to PyPI
+  # ════════════════════════════════════════════════════════════════════════════
+  publish:
+    name: Publish to PyPI
+    needs: [build, sdist, validate-release-payload]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry-run
+    environment: pypi
+    permissions:
+      id-token: write  # Trusted publishing (OIDC)
+
+    steps:
+      - name: Download wheels and sdist
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: "{wheel-*,sdist}"
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -la dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Attach wheels, sdist, xbbg-mcp, MCPB, and xbbg-sdk binaries to GitHub Release
+  # ════════════════════════════════════════════════════════════════════════════
+  release-assets:
+    name: Attach Release Assets
+    needs: [build, mcp-binary, mcpb-bundle, sdk-cli-binary, sdist, validate-release-payload, publish]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry-run
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download wheels, sdist, xbbg-mcp, MCPB, and xbbg-sdk assets
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: "{wheel-*,sdist,mcp-*,mcpb,sdk-cli-*}"
+          merge-multiple: true
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*

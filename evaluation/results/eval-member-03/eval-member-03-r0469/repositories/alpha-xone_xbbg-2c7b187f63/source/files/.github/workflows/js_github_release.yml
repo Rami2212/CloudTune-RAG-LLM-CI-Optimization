@@ -1,0 +1,535 @@
+name: JS GitHub Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version (release tag will be js-v<version>)"
+        required: true
+        type: string
+      notes:
+        description: "Optional release notes appended after the standard asset summary"
+        required: false
+        type: string
+      draft:
+        description: "Create the GitHub release as a draft"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: js-github-release-${{ github.event.inputs.version || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare JS release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
+      tag: ${{ steps.prepare.outputs.tag }}
+      release_name: ${{ steps.prepare.outputs.release_name }}
+      prerelease: ${{ steps.prepare.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Validate version and tag
+        id: prepare
+        run: |
+          RAW_VERSION="${{ inputs.version }}"
+          VERSION="${RAW_VERSION#js-v}"
+          VERSION="${VERSION#v}"
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z0-9.-]+)?$'; then
+            echo "Unsupported version format: $RAW_VERSION" >&2
+            exit 1
+          fi
+
+          TAG="js-v${VERSION}"
+          git fetch --tags origin
+          if git rev-parse "refs/tags/$TAG" >/dev/null 2>&1; then
+            EXISTING_SHA=$(git rev-list -n 1 "$TAG")
+            if [ "$EXISTING_SHA" != "$GITHUB_SHA" ]; then
+              echo "Tag $TAG already exists at $EXISTING_SHA" >&2
+              exit 1
+            fi
+          fi
+
+          if printf '%s\n' "$VERSION" | grep -Eq '[A-Za-z-]'; then
+            PRERELEASE=true
+          else
+            PRERELEASE=false
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_name=xbbg JS packages $VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+
+  validate-js:
+    name: Validate JS package tooling
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install JS package dependencies
+        run: npm ci --prefix js-xbbg
+      - name: Install LangGraph tools package dependencies
+        run: npm ci --prefix js-xbbg-langgraph
+
+
+      - name: Run JS quality suite
+        run: npm --prefix js-xbbg run quality
+      - name: Run LangGraph tools quality suite
+        run: npm --prefix js-xbbg-langgraph run quality
+
+
+  sdk-version:
+    name: Detect SDK Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.detect.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Detect latest downloadable Bloomberg C++ SDK version
+        id: detect
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          detect-only: "true"
+
+  generate-bindings:
+    name: Generate blpapi bindings artifact
+    needs: sdk-version
+    uses: ./.github/workflows/generate-bindings.yml
+    with:
+      sdk-version: ${{ needs.sdk-version.outputs.version }}
+
+  build-core-native:
+    name: Build @xbbg/core native package (${{ matrix.label }})
+    needs: [prepare, sdk-version, generate-bindings, validate-js]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x64
+            package_dir: js-xbbg/packages/xbbg-core-linux-x64
+            # Build against glibc 2.28 (manylinux_2_28) — the same floor as the
+            # official Node.js binaries — so the addon runs on RHEL 8-era distros.
+            container: ghcr.io/${{ github.repository_owner }}/xbbg-manylinux:latest
+          - os: windows-latest
+            label: win32-x64
+            package_dir: js-xbbg/packages/xbbg-core-win32-x64
+          - os: macos-15
+            label: darwin-arm64
+            package_dir: js-xbbg/packages/xbbg-core-darwin-arm64
+
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    env:
+      BLPAPI_VERSION: ${{ needs.sdk-version.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          build-warnings: warn
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Download pre-generated bindings
+        uses: actions/download-artifact@v8
+        with:
+          name: blpapi-bindings
+          path: ci-bindings
+
+      - name: Configure pre-generated bindings path (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          BINDINGS_PATH="$GITHUB_WORKSPACE/ci-bindings/bindings.rs"
+          test -s "$BINDINGS_PATH"
+          echo "BLPAPI_PREGENERATED_BINDINGS=$BINDINGS_PATH" >> "$GITHUB_ENV"
+
+      - name: Configure pre-generated bindings path (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bindingsPath = Join-Path $env:GITHUB_WORKSPACE "ci-bindings\bindings.rs"
+          if (-not (Test-Path $bindingsPath)) {
+            throw "Bindings artifact not found at $bindingsPath"
+          }
+          "BLPAPI_PREGENERATED_BINDINGS=$bindingsPath" >> $env:GITHUB_ENV
+
+      - name: Configure pre-generated bindings path (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          BINDINGS_PATH="$GITHUB_WORKSPACE/ci-bindings/bindings.rs"
+          test -s "$BINDINGS_PATH"
+          echo "BLPAPI_PREGENERATED_BINDINGS=$BINDINGS_PATH" >> "$GITHUB_ENV"
+
+      - name: Setup Bloomberg SDK (Linux)
+        if: runner.os == 'Linux'
+        id: sdk-linux
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          version: ${{ env.BLPAPI_VERSION }}
+          os: Linux
+
+      - name: Setup Bloomberg SDK (Windows)
+        if: runner.os == 'Windows'
+        id: sdk-windows
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          version: ${{ env.BLPAPI_VERSION }}
+          os: Windows
+
+      - name: Setup Bloomberg SDK (macOS)
+        if: runner.os == 'macOS'
+        id: sdk-macos
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          version: ${{ env.BLPAPI_VERSION }}
+          os: macOS
+
+      # napi-xbbg enables xbbg-host/provision whose TLS stack (rustls with aws-lc-rs) compiles C code.
+      - name: Ensure CMake for aws-lc-sys (Linux container)
+        if: runner.os == 'Linux'
+        run: command -v cmake >/dev/null || dnf install -y cmake
+
+      - name: Install JS package dependencies
+        run: npm ci --prefix js-xbbg
+
+      - name: Stage @xbbg/core native package
+        run: npm --prefix js-xbbg run stage:native-package -- --build --release --version "${{ needs.prepare.outputs.version }}"
+
+      - name: Enforce glibc 2.28 floor on native addon (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/check-glibc-max.sh 2.28 "${{ matrix.package_dir }}/napi_xbbg.node"
+
+      - name: Check the engine addon never links the Bloomberg runtime
+        shell: bash
+        run: |
+          py="$(command -v python3 || command -v python)"
+          "$py" scripts/check_native_links.py --addon "${{ matrix.package_dir }}/napi_xbbg.node"
+
+      - name: Upload staged core package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: core-package-${{ matrix.label }}
+          path: ${{ matrix.package_dir }}
+          retention-days: 7
+
+  pack-offline-bundles:
+    name: Pack offline bundles
+    needs: [prepare, build-core-native]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Download linux core package artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: core-package-linux-x64
+          path: js-xbbg/packages/xbbg-core-linux-x64
+
+      - name: Download windows core package artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: core-package-win32-x64
+          path: js-xbbg/packages/xbbg-core-win32-x64
+
+      - name: Download macOS core package artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: core-package-darwin-arm64
+          path: js-xbbg/packages/xbbg-core-darwin-arm64
+
+      - name: Install JS package dependencies
+        run: npm ci --prefix js-xbbg
+
+      - name: Stamp JS package versions
+        run: npm --prefix js-xbbg run stamp:version -- "${{ needs.prepare.outputs.version }}"
+
+      - name: Build offline bundles
+        run: |
+          mkdir -p dist-offline
+          # npm --prefix runs the script from js-xbbg/, so a relative --out-dir
+          # would land in js-xbbg/dist-offline instead of the uploaded path.
+          for label in linux-x64 win32-x64 darwin-arm64; do
+            npm --prefix js-xbbg run build:offline-bundle -- --label "$label" --out-dir "$GITHUB_WORKSPACE/dist-offline"
+          done
+          ls -1 dist-offline
+
+      - name: Upload offline bundles
+        uses: actions/upload-artifact@v7
+        with:
+          name: js-offline-bundles
+          path: dist-offline/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  pack-assets:
+    name: Pack JS release assets
+    needs: [prepare, sdk-version, build-core-native]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Download linux core package artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: core-package-linux-x64
+          path: js-xbbg/packages/xbbg-core-linux-x64
+
+      - name: Download windows core package artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: core-package-win32-x64
+          path: js-xbbg/packages/xbbg-core-win32-x64
+
+      - name: Download macOS core package artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: core-package-darwin-arm64
+          path: js-xbbg/packages/xbbg-core-darwin-arm64
+
+      - name: Install JS package dependencies
+        run: npm ci --prefix js-xbbg
+      - name: Install LangGraph tools package dependencies
+        run: npm ci --prefix js-xbbg-langgraph
+
+
+      - name: Stamp JS package versions
+        run: npm --prefix js-xbbg run stamp:version -- "${{ needs.prepare.outputs.version }}"
+
+      - name: Build wrapper package artifacts
+        run: npm --prefix js-xbbg run build:ts
+      - name: Build LangGraph tools package artifacts
+        run: npm --prefix js-xbbg-langgraph run build
+
+
+      - name: Validate package metadata and types
+        run: |
+          npm --prefix js-xbbg run pack:dry-run -- --all-platforms
+          npm --prefix js-xbbg run pack:lint -- --all-platforms
+          npm --prefix js-xbbg run types:attw -- --all-platforms
+          npm --prefix js-xbbg-langgraph run pack:dry-run
+
+
+      - name: Setup Bloomberg SDK for packed-install smoke tests
+        id: sdk-linux
+        uses: ./.github/actions/setup-blpapi-sdk
+        with:
+          version: ${{ needs.sdk-version.outputs.version }}
+          os: Linux
+
+      - name: Smoke test packed @xbbg/core install
+        shell: bash
+        run: npm --prefix js-xbbg run smoke:packaged-install -- --packed
+
+      - name: Pack JS release artifacts
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p dist
+          npm pack ./js-xbbg/packages/xbbg-core-darwin-arm64 --pack-destination dist
+          npm pack ./js-xbbg/packages/xbbg-core-linux-x64 --pack-destination dist
+          npm pack ./js-xbbg/packages/xbbg-core-win32-x64 --pack-destination dist
+          npm pack ./js-xbbg --pack-destination dist
+          npm pack ./js-xbbg-langgraph --pack-destination dist
+
+          ls -1 dist
+
+      - name: Upload JS release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: js-release-assets
+          path: dist/*.tgz
+          retention-days: 7
+
+  validate-release-payload:
+    name: Validate JS release payload
+    needs: [pack-assets, pack-offline-bundles]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download JS release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: js-release-assets
+          path: dist
+
+      - name: Download offline bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: js-offline-bundles
+          path: dist
+
+      - name: Reject Bloomberg SDK files in release artifacts
+        run: |
+          python - <<'PY'
+          from __future__ import annotations
+
+          from pathlib import Path
+          import sys
+          import tarfile
+          import zipfile
+
+          dist_dir = Path('dist')
+          archive_paths = sorted(path for path in dist_dir.iterdir() if path.is_file())
+          if not archive_paths:
+              raise SystemExit('No JS release artifacts found under dist/')
+
+          def is_forbidden(path_name: str) -> bool:
+              normalized = path_name.replace('\\', '/').lower()
+              basename = normalized.rsplit('/', 1)[-1]
+              if '/vendor/blpapi-sdk/' in f'/{normalized}':
+                  return True
+              if basename.startswith('libblpapi') or basename.startswith('blpapi3') or basename.startswith('blpapi_cpp_'):
+                  return True
+              return False
+
+          violations: list[str] = []
+          for archive_path in archive_paths:
+              if is_forbidden(archive_path.name):
+                  violations.append(f'{archive_path}: forbidden top-level artifact name')
+                  continue
+
+              archive_name = archive_path.name.lower()
+              if archive_name.endswith(('.tar.gz', '.tar.xz', '.tgz')):
+                  with tarfile.open(archive_path) as archive:
+                      for member in archive.getmembers():
+                          if is_forbidden(member.name):
+                              violations.append(f'{archive_path}: {member.name}')
+              elif archive_name.endswith(('.zip', '.whl')):
+                  with zipfile.ZipFile(archive_path) as archive:
+                      for member in archive.namelist():
+                          if is_forbidden(member):
+                              violations.append(f'{archive_path}: {member}')
+
+          if violations:
+              print('Bloomberg SDK files detected in JS release artifacts:', file=sys.stderr)
+              for violation in violations:
+                  print(f'  - {violation}', file=sys.stderr)
+              raise SystemExit(1)
+          PY
+
+  create-release:
+    name: Create JS GitHub release
+    needs: [prepare, validate-release-payload]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download JS release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: js-release-assets
+          path: dist
+
+      - name: Download offline bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: js-offline-bundles
+          path: dist
+
+      - name: Create or reuse JS release tag
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          git fetch --tags origin
+          if git rev-parse "refs/tags/$TAG" >/dev/null 2>&1; then
+            EXISTING_SHA=$(git rev-list -n 1 "$TAG")
+            if [ "$EXISTING_SHA" != "$GITHUB_SHA" ]; then
+              echo "Tag $TAG already exists at $EXISTING_SHA" >&2
+              exit 1
+            fi
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$GITHUB_SHA" -m "JS release $TAG"
+          git push origin "$TAG"
+
+      - name: Write release notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          EXTRA_NOTES: ${{ inputs.notes }}
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import os
+
+          version = os.environ['VERSION']
+          extra_notes = os.environ.get('EXTRA_NOTES', '').strip()
+          lines = [
+              '## JS release assets',
+              '',
+              f'GitHub-only tarball release for the xbbg JavaScript package families at version {version}.',
+              '',
+              '### Included packages',
+              '- `@xbbg/core`',
+              '- `@xbbg/langgraph`',
+              '- `@xbbg/core-darwin-arm64`',
+              '- `@xbbg/core-linux-x64`',
+              '- `@xbbg/core-win32-x64`',
+              '',
+              '### Offline bundles',
+              'Preinstalled `bundle/node_modules` zips for air-gapped installs:',
+              f'- `xbbg-offline-linux-x64-{version}.zip`',
+              f'- `xbbg-offline-win32-x64-{version}.zip`',
+              f'- `xbbg-offline-darwin-arm64-{version}.zip`',
+              '',
+              'These release assets do not bundle Bloomberg SDK files or the Bloomberg runtime.',
+              "Provide the runtime locally via Bloomberg's `blpapi` package, `BLPAPI_ROOT`, or another supported path.",
+          ]
+          if extra_notes:
+              lines.extend(['', '## Maintainer notes', extra_notes])
+          Path('/tmp/js-release-notes.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          PY
+
+      - name: Upload JS artifacts to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.release_name }}
+          body_path: /tmp/js-release-notes.md
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: false
+          generate_release_notes: false
+          files: |
+            dist/*.tgz
+            dist/*.zip

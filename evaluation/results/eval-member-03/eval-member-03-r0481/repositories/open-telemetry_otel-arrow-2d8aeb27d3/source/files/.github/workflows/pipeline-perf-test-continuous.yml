@@ -1,0 +1,159 @@
+name: Pipeline Performance Tests - Continuous
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - 'tools/pipeline_perf_test/**'
+      - 'tools/comparison_dashboard/**'
+      - '.github/workflows/scripts/**'
+      - '.github/workflows/pipeline-perf-test-continuous.yml'
+  workflow_dispatch:
+
+jobs:
+  pipeline-perf-test:
+    runs-on: oracle-bare-metal-64cpu-1024gb-x86-64-ubuntu-24
+    steps:
+      # Route tool-created temp files to RUNNER_TEMP, which GitHub Actions empties
+      # at the start and end of every job. Required when running directly on the
+      # shared bare-metal host (no job-level container) per
+      # https://github.com/open-telemetry/community/blob/main/docs/how-to-use-bare-metal-runner.md
+      - name: Route temp files to RUNNER_TEMP
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Work around persisted non-cone sparse state: actions/checkout#2249.
+      - name: Restore full checkout on reused runner
+        run: |
+          git config --local core.sparseCheckout false
+          git sparse-checkout disable
+
+      - name: System topology (NUMA, CPU, memory)
+        run: |
+          echo "### System Topology" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          lscpu | grep -E "Model name|Socket|Core|Thread|NUMA|CPU\(s\)" | tee -a $GITHUB_STEP_SUMMARY
+          echo "" | tee -a $GITHUB_STEP_SUMMARY
+          numactl --hardware 2>/dev/null | tee -a $GITHUB_STEP_SUMMARY || echo "numactl not available"
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Set up Python (non-OL8)
+        if: ${{ steps.detect_os.outputs.id != 'ol' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build dataflow_engine
+        run: |
+          git submodule init
+          git submodule update
+          cd rust/otap-dataflow
+          docker buildx build --load --build-context otel-arrow=../../ -f Dockerfile -t df_engine .
+          cd ../..
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --user --require-hashes -r tools/pipeline_perf_test/orchestrator/requirements.lock.txt
+          python -m pip install --user --require-hashes -r tools/pipeline_perf_test/load_generator/requirements.lock.txt
+
+      - name: Run pipeline performance test log suite
+        run: |
+          cd tools/pipeline_perf_test
+          python orchestrator/run_orchestrator.py --config test_suites/integration/continuous/100klrps-docker.yaml
+
+      - name: Upload benchmark results for processing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-results-pipeline
+          path: tools/pipeline_perf_test/results/integration/gh-actions-benchmark/*.json
+
+      - name: Add benchmark link to job summary
+        run: |
+          echo "### Benchmark Results" >> $GITHUB_STEP_SUMMARY
+          echo "[View the benchmark results here](https://open-telemetry.github.io/otel-arrow/benchmarks/continuous/)" >> $GITHUB_STEP_SUMMARY
+
+      # Bare-metal host cleanup: remove only the Docker artifacts created by
+      # this job. Avoid broad commands (e.g. rm -rf /tmp/*) per the shared
+      # runner guidelines.
+      - name: Clean up Docker artifacts created by this job
+        if: always()
+        run: |
+          docker rmi -f df_engine 2>/dev/null || true
+          # Prune dangling (unused) build cache and images only.
+          docker builder prune -f 2>/dev/null || true
+          docker image prune -f 2>/dev/null || true
+
+  update-benchmarks:
+    runs-on: ubuntu-26.04
+    needs: [pipeline-perf-test]
+    permissions:
+      # contents permission to update benchmark contents in gh-pages branch
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download benchmark artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: benchmark-results-pipeline*
+          merge-multiple: true
+          path: results-pipeline
+
+      - name: Consolidate pipeline benchmark data
+        run: |
+          bash ./.github/workflows/scripts/consolidate-benchmarks.sh results-pipeline output-pipeline.json
+
+      - name: Update pipeline benchmark data and deploy to GitHub Pages
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          tool: "customSmallerIsBetter"
+          output-file-path: output-pipeline.json
+          gh-pages-branch: benchmarks
+          max-items-in-chart: 100
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          benchmark-data-dir-path: "docs/benchmarks/continuous"
+          auto-push: true
+          save-data-file: true
+
+      - name: Add benchmark link to job summary
+        run: |
+          echo "### Benchmark Results" >> $GITHUB_STEP_SUMMARY
+          echo "[View the pipeline benchmark results here](https://open-telemetry.github.io/otel-arrow/benchmarks/continuous/)" >> $GITHUB_STEP_SUMMARY
+
+  workflow-notification:
+    permissions:
+      issues: write
+    needs:
+      - pipeline-perf-test
+      - update-benchmarks
+    if: always()
+    uses: open-telemetry/shared-workflows/.github/workflows/workflow-failure-issue.yml@efc55838c9769c5476e0a5cf7183a8c5b4ae70a5 # v0.24.0
+    with:
+      success: ${{ needs.pipeline-perf-test.result == 'success' && needs.update-benchmarks.result == 'success' }}

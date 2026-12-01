@@ -1,0 +1,270 @@
+name: CI ROS 1
+
+on:
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: Run the full render/backend matrix instead of the reduced dev matrix.
+        required: false
+        default: false
+        type: boolean
+      coverage:
+        description: Include coverage jobs and upload Codecov reports. Implies full_matrix.
+        required: false
+        default: false
+        type: boolean
+  pull_request:
+    branches:
+      - hybrid-devel
+  push:
+    branches:
+      - hybrid-devel
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  push-gate:
+    name: Push skip gate
+    # Always run so job outputs propagate on pull_request (a skipped needs-job
+    # drops downstream outputs and empties the matrix). Non-push events emit
+    # skip=false; push uses ci_push_skip.py (merged PR into hybrid-devel / Version Bot).
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.skip.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pyyaml
+      - id: skip
+        name: Decide whether to skip full CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" != "push" ]]; then
+            echo "skip=false" | tee -a "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          author_name=$(git log -1 --format=%an "${SHA}")
+          author_email=$(git log -1 --format=%ae "${SHA}")
+          merged_bases=$(gh api "repos/${REPO}/commits/${SHA}/pulls" --paginate \
+            --jq '.[] | select(.merged_at != null) | .base.ref')
+          args=()
+          while IFS= read -r base; do
+            if [[ -n "${base}" ]]; then args+=(--pr-base "${base}"); fi
+          done <<< "${merged_bases}"
+          python3 .versioning/scripts/ci_push_skip.py \
+            --author-name "${author_name}" --author-email "${author_email}" "${args[@]}"
+
+  docker-paths:
+    name: Detect docker image inputs
+    needs: push-gate
+    if: ${{ !cancelled() && needs.push-gate.result != 'failure' && needs.push-gate.result != 'cancelled' && needs.push-gate.outputs.skip == 'false' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      changed: ${{ steps.filter.outputs.docker }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            docker:
+              - '.docker/**'
+              - '.dockerignore'
+              - '.github/workflows/docker.ros1.yaml'
+              - '.github/workflows/*.ros1.rosinstall'
+
+  docker-image:
+    name: Refresh docker image
+    needs: [push-gate, docker-paths]
+    # Always call (when CI not push-skipped). rebuild=false → no-op success inside
+    # docker.ros1.yaml; skipping this job empties downstream matrix outputs.
+    if: ${{ !cancelled() && needs.push-gate.result != 'failure' && needs.push-gate.result != 'cancelled' && needs.push-gate.outputs.skip == 'false' && needs.docker-paths.result == 'success' }}
+    # Caller ceiling for reusable docker.ros1.yaml (build asks packages: write).
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.ros1.yaml
+    with:
+      rebuild: ${{ needs.docker-paths.outputs.changed == 'true' }}
+    secrets: inherit
+
+  ci-policy:
+    name: Select CI matrix
+    needs: [push-gate, docker-paths, docker-image]
+    if: |
+      always()
+      && !cancelled()
+      && needs.push-gate.result != 'failure'
+      && needs.push-gate.result != 'cancelled'
+      && needs.push-gate.outputs.skip == 'false'
+      && needs.docker-paths.result == 'success'
+      && needs.docker-image.result == 'success'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.policy.outputs.matrix }}
+    steps:
+      - id: policy
+        name: Build matrix
+        run: |
+          full_matrix=false
+          coverage=false
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            full_matrix="${{ inputs.full_matrix }}"
+            coverage="${{ inputs.coverage }}"
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            if [[ "${{ github.ref_name }}" != dev/* ]]; then
+              full_matrix=true
+              coverage=true
+            fi
+          elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            if [[ "${{ github.base_ref }}" == "hybrid-devel" || "${{ github.head_ref }}" != dev/* ]]; then
+              full_matrix=true
+              coverage=true
+            fi
+          fi
+
+          if [[ "${coverage}" == "true" ]]; then
+            full_matrix=true
+          fi
+
+          if [[ "${full_matrix}" != "true" ]]; then
+            matrix='{"include":[{"distro":"one","gui_backend":"GLFW","offscreen_backend":"ANY","mujoco":"3.17.0","check":"plain"}]}'
+          elif [[ "${coverage}" == "true" ]]; then
+            matrix='{"include":[{"distro":"one","gui_backend":"GLFW","offscreen_backend":"ANY","mujoco":"3.17.0","check":"ccov"},{"distro":"one","gui_backend":"GLFW","offscreen_backend":"DISABLE","mujoco":"3.17.0","check":"ccov"},{"distro":"one","gui_backend":"DISABLE","offscreen_backend":"OSMESA","mujoco":"3.17.0","check":"ccov"},{"distro":"one","gui_backend":"DISABLE","offscreen_backend":"DISABLE","mujoco":"3.17.0","check":"ccov"}]}'
+          else
+            matrix='{"include":[{"distro":"one","gui_backend":"GLFW","offscreen_backend":"ANY","mujoco":"3.17.0","check":"plain"},{"distro":"one","gui_backend":"GLFW","offscreen_backend":"DISABLE","mujoco":"3.17.0","check":"plain"},{"distro":"one","gui_backend":"DISABLE","offscreen_backend":"OSMESA","mujoco":"3.17.0","check":"plain"},{"distro":"one","gui_backend":"DISABLE","offscreen_backend":"DISABLE","mujoco":"3.17.0","check":"plain"}]}'
+          fi
+
+          echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
+
+  default:
+    needs: ci-policy
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.ci-policy.outputs.matrix) }}
+
+    env:
+      BUILDER: colcon
+      MUJOCO_DIR: /vol/mujoco/mujoco-${{ matrix.mujoco }} # for self-hosted runners
+      DOCKER_RUN_OPTS: -e MUJOCO_DIR=/root/mujoco/${{ matrix.mujoco }} -e DISPLAY=:99.0
+      DOCKER_IMAGE: ubiagni/mujoco_ros:${{ matrix.distro }}-ci
+
+      # For now we have flags defined in the CMakeLists, using all flags makes the build break
+      # I'll fix this once I find some time to do it
+      # CXXFLAGS: -Wall -Wextra -Wwrite-strings -Wunreachable-code -Wpointer-arith -Wredundant-decls
+      CXXFLAGS: -Wwrite-strings -Wunreachable-code -Wpointer-arith -Wredundant-decls
+      UPSTREAM_WORKSPACE: .github/workflows/upstream.ros1.rosinstall
+      # Install Python MuJoCo matching the C++ MuJoCo version under test.
+      # GLFW jobs additionally need xvfb.
+      AFTER_INIT: >
+        apt-get update -q;
+        apt-get install -qy python3-pip${{ matrix.gui_backend == 'GLFW' && ' xvfb' || '' }};
+        python3 -m pip install mujoco==${{ matrix.mujoco }};
+        ${{ matrix.gui_backend == 'GLFW' && 'Xvfb :99 & n=0; until [ -S /tmp/.X11-unix/X99 ]; do n=$((n+1)); if [ "$n" -gt 100 ]; then echo "Xvfb :99 failed to start" >&2; exit 1; fi; sleep 0.1; done' || '' }}
+      # Pull any updates to the upstream workspace
+      AFTER_SETUP_UPSTREAM_WORKSPACE: vcs pull $BASEDIR/upstream_ws/src
+      AFTER_SETUP_DOWNSTREAM_WORKSPACE: vcs pull $BASEDIR/downstream_ws/src
+      # Clear ccache stats before and log the stats after the build
+      AFTER_SETUP_CCACHE: ccache --zero-stats --max-size=10.0G
+      AFTER_BUILD_TARGET_WORKSPACE: ccache --show-stats
+      AFTER_BUILD_DOWNSTREAM_WORKSPACE: ccache --show-stats
+      # Compile CCOV with Debug. Enable -Werror.
+      TARGET_CMAKE_ARGS: >
+        -DCMAKE_BUILD_TYPE=${{ matrix.check == 'ccov' && 'Debug' || 'Release'}}
+        -DCMAKE_CXX_FLAGS="-Werror $CXXFLAGS${{ (matrix.check == 'ccov' && ' --coverage -O2 -fno-omit-frame-pointer') || '' }}"
+        -DWITH_GUI=${{ matrix.gui_backend == 'GLFW' && 'ON' || 'OFF' }}
+        -DOFFSCREEN_BACKEND=${{ matrix.offscreen_backend }}
+      UPSTREAM_CMAKE_ARGS: -DCMAKE_CXX_FLAGS= -DCMAKE_CXX_STANDARD=17
+
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      BASEDIR: ${{ github.workspace }}/.work
+      CCOV: ${{ matrix.check == 'ccov' }}
+
+    name: "${{ matrix.distro }} mj-${{ matrix.mujoco }} ${{ matrix.gui_backend }} + ${{ matrix.offscreen_backend }}${{ matrix.check == 'plain' && ' + test' || ' ' }}${{ matrix.check == 'ccov' && ' + ccov' || ' '}}"
+    runs-on: ${{ matrix.render_backend == 'EGL' && matrix.distro || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Cache upstream workspace
+        uses: rhaschke/cache@main
+        with:
+          path: ${{ env.BASEDIR }}/upstream_ws
+          key: ${{ env.CACHE_PREFIX }}-${{ github.run_id }}
+          restore-keys: ${{ env.CACHE_PREFIX }}
+        env:
+          GHA_CACHE_SAVE: always
+          CACHE_PREFIX: upstream_ws-${{ matrix.distro }}-${{ hashFiles('.github/workflows/upstream.ros1.rosinstall', '.github/workflows/ci.ros1.yaml') }}
+      # The target directory cache doesn't include the source directory because
+      # that comes from the checkout.  See "prepare target_ws for cache" task below
+      - name: Cache target workspace
+        if: matrix.check != 'ccov'
+        uses: rhaschke/cache@main
+        with:
+          path: ${{ env.BASEDIR }}/target_ws
+          key: ${{ env.CACHE_PREFIX }}-${{ github.run_id }}
+          restore-keys: ${{ env.CACHE_PREFIX }}
+        env:
+          GHA_CACHE_SAVE: always
+          CACHE_PREFIX: target_ws${{ matrix.check == 'ccov' && '-ccov' || '' }}-${{ matrix.distro }}-${{ matrix.gui_backend }}-${{ matrix.offscreen_backend }}-${{ hashFiles('**/CMakeLists.txt', '**/package.xml', '.github/workflows/ci.ros1.yaml') }}
+      - name: Cache ccache
+        uses: rhaschke/cache@main
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CACHE_PREFIX }}-${{ github.sha }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ env.CACHE_PREFIX }}-${{ github.sha }}
+            ${{ env.CACHE_PREFIX }}
+        env:
+          GHA_CACHE_SAVE: always
+          CACHE_PREFIX: ccache-${{ matrix.distro }}${{ matrix.check == 'ccov' && '-ccov' || '' }}
+
+      - id: ici
+        name: Run industrial_ci
+        uses: rhaschke/industrial_ci@master
+
+      - name: Upload test artifacts (on failure)
+        uses: actions/upload-artifact@v4
+        if: failure() && (steps.ici.outputs.run_target_test || steps.ici.outputs.target_test_results)
+        with:
+          name: test-results-${{ matrix.distro }}-${{ matrix.gui_backend }}-${{ matrix.offscreen_backend }}
+          path: ${{ env.BASEDIR }}/target_ws/**/test_results/**/*.xml
+      - name: Generate codecov report
+        uses: rhaschke/lcov-action@main
+        if: always() && matrix.check == 'ccov' && steps.ici.outputs.target_test_results == '0'
+        with:
+          docker: ${{ '$DOCKER_IMAGE' }}
+          workdir: ${{ env.BASEDIR }}/target_ws
+          ignore: '"*/target_ws/build/*" "*/target_ws/install/*" "*/test/*"'
+          output: ${{ env.BASEDIR }}/target_ws/coverage-${{ matrix.distro }}-${{ matrix.gui_backend }}-${{ matrix.offscreen_backend }}.info
+      - name: Upload codecov report
+        uses: codecov/codecov-action@v5
+        if: always() && matrix.check == 'ccov' && steps.ici.outputs.target_test_results == '0'
+        with:
+          files: ${{ env.BASEDIR }}/target_ws/coverage-${{ matrix.distro }}-${{ matrix.gui_backend }}-${{ matrix.offscreen_backend }}.info
+      - name: Prepare target_ws for cache
+        if: always() && matrix.check != 'ccov'
+        run: |
+          du -sh ${{ env.BASEDIR }}/target_ws
+          sudo find ${{ env.BASEDIR }}/target_ws -wholename '*/test_results/*' -delete
+          sudo rm -rf ${{ env.BASEDIR }}/target_ws/src ${{ env.BASEDIR }}/target_ws/logs
+          du -sh ${{ env.BASEDIR }}/target_ws

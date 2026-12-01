@@ -1,0 +1,443 @@
+name: build test and package
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths-ignore:
+      - ".devcontainer/**"
+      - ".github/**"
+      - "!.github/workflows/**"
+      - "docs/**"
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+env:
+  PYTHONUNBUFFERED: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+        robot-version:
+          ["rf50", "rf60", "rf61", "rf70", "rf71", "rf72", "rf73", "rf74", "rf75"]
+        # each Robot Framework version only with the Python versions it officially supports, see CONTRIBUTING.md
+        exclude:
+          - { python-version: "3.11", robot-version: "rf50" }
+          - { python-version: "3.12", robot-version: "rf50" }
+          - { python-version: "3.12", robot-version: "rf60" }
+          - { python-version: "3.13", robot-version: "rf50" }
+          - { python-version: "3.13", robot-version: "rf60" }
+          - { python-version: "3.13", robot-version: "rf61" }
+          - { python-version: "3.13", robot-version: "rf70" }
+          - { python-version: "3.14", robot-version: "rf50" }
+          - { python-version: "3.14", robot-version: "rf60" }
+          - { python-version: "3.14", robot-version: "rf61" }
+          - { python-version: "3.14", robot-version: "rf70" }
+          - { python-version: "3.14", robot-version: "rf71" }
+          - { python-version: "3.14", robot-version: "rf72" }
+          - { python-version: "3.15", robot-version: "rf50" }
+          - { python-version: "3.15", robot-version: "rf60" }
+          - { python-version: "3.15", robot-version: "rf61" }
+          - { python-version: "3.15", robot-version: "rf70" }
+          - { python-version: "3.15", robot-version: "rf71" }
+          - { python-version: "3.15", robot-version: "rf72" }
+          - { python-version: "3.15", robot-version: "rf73" }
+          - { python-version: "3.15", robot-version: "rf74" }
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup python ${{ matrix.python-version }} environment
+        id: setup-python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Hatch
+        uses: pypa/hatch@install
+
+      - name: Check Python of the test environment
+        env:
+          # without it, Hatch creates the environment with the Python it runs on itself
+          HATCH_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: hatch run test.${{ matrix.robot-version }}:python -c "import sys; print(sys.version); sys.exit(sys.version_info[:2] != tuple(map(int, '${{ matrix.python-version }}'.split('.'))))"
+
+      - name: Test Python Packages
+        env:
+          HATCH_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: hatch run test.${{ matrix.robot-version }}:test "--junitxml=test-results/os-${{ matrix.os }}-py-${{ matrix.python-version }}-${{ matrix.robot-version }}/test-results.xml"
+
+      - name: Upload Test Results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-os-${{ matrix.os }}-py-${{ matrix.python-version }}-${{ matrix.robot-version }}
+          path: test-results
+
+  test-jetbrains:
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: jetbrains
+          java-version: 21
+        env:
+          # the JetBrains distribution reads the token for its GitHub API requests only from here
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: always
+
+      - name: Test JetBrains Plugin
+        working-directory: intellij-client
+        run: ./gradlew --console=plain test
+
+      - name: Upload Test Results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-jetbrains-${{ matrix.os }}
+          path: intellij-client/build/test-results/test
+
+  test-vscode:
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+        # the minimum version that engines.vscode in package.json declares, and the newest stable release
+        vscode: [minimum, stable]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@v6
+        with:
+          node-version: "26"
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+
+      - name: Update npm
+        # Node.js bundles an older npm; use the current one, as in local development.
+        run: npm install -g npm@latest
+
+      - name: install node modules
+        run: npm install --include=dev
+
+      - name: Setup Python environment
+        # for the run terminal's script, with the oldest Python that RobotCode supports
+        id: setup-python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+
+      - name: Resolve the VS Code version
+        id: vscode
+        # minimum as .vscode-test.mjs reads it; stable from the API that @vscode/test-electron asks
+        env:
+          VSCODE_LEG: ${{ matrix.vscode }}
+        run: |
+          if [ "$VSCODE_LEG" = "minimum" ]; then
+            version=$(node -p "require('./package.json').engines.vscode.replace(/^[^0-9]*/, '')")
+          else
+            version=$(curl -fsSL https://update.code.visualstudio.com/api/releases/stable | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8'))[0]")
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache VS Code and its extensions for the tests
+        # per resolved version; the extensions stay at the versions installed first for it
+        uses: actions/cache@v6
+        with:
+          path: |
+            .vscode-test/vscode-*
+            .vscode-test/extensions
+          key: vscode-test-${{ runner.os }}-${{ steps.vscode.outputs.version }}
+
+      - name: Test VS Code Extension
+        # VS Code needs a display on Linux; the reporters of .vscode-test.mjs list the tests in the log and write
+        # test-results/vscode/test-results.xml
+        env:
+          VSCODE_VERSION: ${{ steps.vscode.outputs.version }}
+          ROBOTCODE_TEST_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a npm test -- --reporter mocha-multi-reporters --code-version "$VSCODE_VERSION"
+          else
+            npm test -- --reporter mocha-multi-reporters --code-version "$VSCODE_VERSION"
+          fi
+
+      - name: Upload Test Results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-vscode-${{ matrix.os }}-${{ matrix.vscode }}
+          path: test-results/vscode
+
+  publish-test-results:
+    needs: [test, test-jetbrains, test-vscode]
+    runs-on: ubuntu-latest
+    permissions:
+      checks: write
+
+      # only needed unless run with comment_mode: off
+      pull-requests: write
+
+    if: always()
+
+    steps:
+      - name: Download Artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: Publish Unit Test Results
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        if: (!cancelled())
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          files: |
+            ./**/test-results.xml
+            ./**/TEST-*.xml
+
+  code-quality:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@v6
+        with:
+          node-version: "26"
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+
+      - name: Update npm
+        # Node.js bundles an older npm; use the current one, as in local development.
+        run: npm install -g npm@latest
+
+      - name: install node modules
+        run: npm install --include=dev
+
+      - name: setup python environment
+        id: setup-python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+
+      - name: Install Hatch
+        uses: pypa/hatch@install
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: jetbrains
+          java-version: 21
+        env:
+          # the JetBrains distribution reads the token for its GitHub API requests only from here
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: always
+
+      - run: hatch run lint:style
+        if: always()
+
+      - run: hatch run lint:typing
+        if: always()
+
+      - run: npm run lint
+        if: always()
+
+      - name: Verify JetBrains Plugin (released IDE versions)
+        if: always()
+        working-directory: intellij-client
+        run: |
+          finish() {
+            shopt -s nullglob
+            reports=(build/reports/pluginVerifier/*/report.md)
+            {
+              echo "# Plugin Verifier: Released IDE Versions"
+              echo
+              [ ${#reports[@]} -gt 0 ] || echo "No report was written, see the log of this step."
+              for report in "${reports[@]}"; do
+                echo "- $(basename "$(dirname "$report")"): $(awk 'NR > 1 && NF { print; exit }' "$report")"
+              done
+              for report in "${reports[@]}"; do
+                echo
+                sed 's/^#/##/' "$report"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+          trap finish EXIT
+
+          ./gradlew --console=plain verifyPlugin
+
+      - name: Verify JetBrains Plugin (EAP builds)
+        if: always()
+        # EAP builds only warn; the released versions above are the gate
+        continue-on-error: true
+        working-directory: intellij-client
+        run: |
+          finish() {
+            status=$?
+            shopt -s nullglob
+            reports=(build/reports/pluginVerifier-eap/*/report.md)
+            problems=""
+            {
+              echo "# Plugin Verifier: EAP Builds"
+              echo
+              [ ${#reports[@]} -gt 0 ] || echo "No report was written, see the log of this step."
+              for report in "${reports[@]}"; do
+                ide=$(basename "$(dirname "$report")")
+                verdict=$(awk 'NR > 1 && NF { print; exit }' "$report")
+                echo "- $ide: $verdict"
+                [[ $verdict == Compatible* ]] || problems+="${problems:+; }$ide: $verdict"
+              done
+              for report in "${reports[@]}"; do
+                echo
+                sed 's/^#/##/' "$report"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$status" -ne 0 ]; then
+              echo "::warning title=Plugin verifier (EAP builds)::${problems:-verifyPlugin failed, see the log of this step}"
+            fi
+          }
+          trap finish EXIT
+
+          ./gradlew --console=plain verifyPlugin -PverifyEap
+
+      - name: Upload Plugin Verifier Reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pluginVerifier-result
+          path: |
+            intellij-client/build/reports/pluginVerifier
+            intellij-client/build/reports/pluginVerifier-eap
+
+  package:
+    needs: [test, test-jetbrains, test-vscode]
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - run: git describe --tag
+      - run: git describe --tag --long --first-parent --match "v[0-9]*"
+
+      - name: setup python environment
+        id: setup-python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+
+      - name: Install Hatch
+        uses: pypa/hatch@install
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@v6
+        with:
+          node-version: "26"
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+
+      - name: Update npm
+        # Node.js bundles an older npm; use the current one, as in local development.
+        run: npm install -g npm@latest
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: jetbrains
+          java-version: 21
+        env:
+          # the JetBrains distribution reads the token for its GitHub API requests only from here
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: always
+
+      - name: install node modules
+        run: npm install --include=dev
+
+      - name: update versions from git
+        if: ${{ !startsWith( github.ref, 'refs/tags/v') }}
+        run: hatch run build:update-git-versions
+
+      - name: update doc links
+        if: ${{ startsWith( github.ref, 'refs/tags/v') }}
+        run: hatch run build:update-doc-links
+
+      - name: Update Changelog
+        run: hatch run build:git-cliff -o CHANGELOG.md
+
+      - name: package
+        run: hatch run build:package
+
+      - name: Upload VSCode package
+        id: upload-vscode-package
+        uses: actions/upload-artifact@v7
+        with:
+          name: vscode-package
+          path: dist/robotcode*.vsix
+
+      - name: Upload python package
+        id: upload-python-packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-packages
+          path: dist/*.tar.gz
+
+      - name: Upload python wheel package
+        id: upload-wheel-packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheel-packages
+          path: dist/*.whl
+
+      - name: Upload intellij plugin
+        id: upload-intellij-package
+        uses: actions/upload-artifact@v7
+        with:
+          name: intellij-package
+          path: intellij-client/build/distributions/*.zip

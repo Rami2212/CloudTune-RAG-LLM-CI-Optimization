@@ -1,0 +1,188 @@
+name: iOS E2E
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions: {}
+
+env:
+  NODE_OPTIONS: '--max-old-space-size=6144'
+  SHARD_TOTAL: 4
+
+jobs:
+  # iOS build job
+  build:
+    name: Test Build
+    if: |
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'e2e') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'e2e'))
+    runs-on: macos-26-xlarge
+    permissions:
+      contents: read
+    concurrency:
+      group: e2e-ios-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    timeout-minutes: 45
+    outputs:
+      artifact-id: ${{ steps.build.outputs.artifact-id }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Build
+        id: build
+        uses: ./.github/actions/ios-build
+        with:
+          destination: simulator
+          is-testing: 'true'
+          enable-dev-mode: '0'
+          sentry-auth-token: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          deploy-pkey-dotenv: ${{ secrets.DEPLOY_PKEY_DOTENV_REPO }}
+          deploy-pkey-scripts: ${{ secrets.DEPLOY_PKEY_SCRIPTS_REPO }}
+          deploy-pkey-sandbox: ${{ secrets.DEPLOY_PKEY_SANDBOX_REPO }}
+          ci-scripts: ${{ secrets.CI_SCRIPTS }}
+
+  # iOS e2e tests job
+  e2e-tests:
+    name: E2E Tests (Shard ${{ matrix.shard-index }})
+    needs: build
+    runs-on: macos-26-xlarge
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard-index: [1, 2, 3, 4]
+    concurrency:
+      group: e2e-ios-${{ github.workflow }}-${{ github.ref }}-shard-${{ matrix.shard-index }}
+      cancel-in-progress: false
+    timeout-minutes: 30
+    env:
+      SHARD_INDEX: ${{ matrix.shard-index }}
+      ARTIFACTS_FOLDER: e2e-artifacts
+      RESULTS_FOLDER: e2e-results
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Setup env key
+        uses: ./.github/actions/ssh/
+        with:
+          name: env
+          key: ${{ secrets.DEPLOY_PKEY_DOTENV_REPO }}
+
+      - name: Setup env
+        env:
+          SSH_AUTH_SOCK: /tmp/ssh_agent_env.sock
+        run: |
+          git clone git@github.com:rainbow-me/rainbow-env.git
+          mv rainbow-env/dotenv .env
+          rm -rf rainbow-env
+
+      - name: Install Maestro and Anvil
+        uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151 # v4.0.1
+        with:
+          install_args: maestro foundry
+
+      - name: Download and Unpack IPA artifact
+        run: |
+          curl -L -H "Authorization: token ${{ github.token }}" -o artifact.zip "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/${{ needs.build.outputs.artifact-id }}/zip"
+          unzip artifact.zip -d downloaded-artifacts
+          ls -l downloaded-artifacts
+          APP_ARCHIVE_PATH=$(find downloaded-artifacts -name "*.tar.gz" -print -quit)
+          tar -xzf "$APP_ARCHIVE_PATH" -C downloaded-artifacts
+          APP_PATH=$(find downloaded-artifacts -name "*.app" -type d | head -n 1)
+          echo "ARTIFACT_PATH_FOR_E2E=$APP_PATH" >> $GITHUB_ENV
+
+      - uses: futureware-tech/simulator-action@e89aa8f93d3aec35083ff49d2854d07f7186f7f5 # v5
+        id: simulator
+        with:
+          model: 'iPhone 17'
+          os_version: '26.4'
+          wait_for_boot: true
+          boot_timeout_seconds: 180
+
+      # Most iOS users have biometrics enabled. The E2E suite should exercise that
+      # configuration; a fresh simulator is unenrolled and drops the send button out of
+      # hold-to-authorize. Keep ahead of first launch, useBiometryType caches the read.
+      - name: Enroll Face ID
+        run: ./scripts/e2e-ios-enroll-biometrics.sh
+        env:
+          DEVICE_UDID: ${{ steps.simulator.outputs.udid }}
+
+      - name: Run Tests
+        run: ./scripts/e2e-ios-ci.sh
+        env:
+          DEVICE_UDID: ${{ steps.simulator.outputs.udid }}
+
+      - name: Upload artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: artifacts-${{ matrix.shard-index }}
+          path: ${{ env.ARTIFACTS_FOLDER }}
+
+      - name: Upload results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: e2e-results-${{ matrix.shard-index }}
+          path: ${{ env.RESULTS_FOLDER }}
+          if-no-files-found: warn
+
+  results:
+    name: E2E results
+    needs: e2e-tests
+    if: ${{ !cancelled() && needs.e2e-tests.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Setup Node
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version-file: '.node-version'
+
+      - name: Download shard results
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: e2e-results-*
+          merge-multiple: true
+          path: e2e-results
+
+      - name: Render summary
+        run: node tools/e2e-summary/index.ts e2e-results "$SHARD_TOTAL"
+
+  notify-failure:
+    name: Notify Slack on failure
+    needs: [build, e2e-tests]
+    if: |
+      always() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/develop' &&
+      (needs.build.result == 'failure' || needs.e2e-tests.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Notify Slack
+        uses: ./.github/actions/slack-notify-failure
+        with:
+          slack-token: ${{ secrets.SLACK_BOT_TOKEN }}
+          channel-id: ${{ vars.SLACK_CHANNEL_ID_FRONTEND_ALERTS }}
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

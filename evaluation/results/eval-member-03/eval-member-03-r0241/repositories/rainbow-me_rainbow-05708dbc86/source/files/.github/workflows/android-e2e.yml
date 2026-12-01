@@ -1,0 +1,299 @@
+name: Android
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions: {}
+
+env:
+  PR_NUMBER: ${{ github.event.pull_request.number }}
+  SHARD_TOTAL: 4
+
+jobs:
+  build:
+    name: Test Build
+    if: |
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'e2e') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'e2e'))
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    concurrency:
+      group: e2e-android-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    outputs:
+      artifact-id: ${{ steps.rock-remote-build-android.outputs.artifact-id }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Setup workspace
+        uses: ./.github/actions/setup
+        with:
+          deploy-pkey-dotenv: ${{ secrets.DEPLOY_PKEY_DOTENV_REPO }}
+          deploy-pkey-scripts: ${{ secrets.DEPLOY_PKEY_SCRIPTS_REPO }}
+          deploy-pkey-sandbox: ${{ secrets.DEPLOY_PKEY_SANDBOX_REPO }}
+          ci-scripts: ${{ secrets.CI_SCRIPTS }}
+          google-services: 'true'
+          is-testing: 'true'
+          enable-dev-mode: '0'
+
+      - name: Audit CI
+        run: yarn audit-ci --config audit-ci.jsonc
+
+      - name: Rock Remote Build - Android
+        id: rock-remote-build-android
+        uses: callstackincubator/android@8c2cb70c209cc7f832130b6e49bcbcaa7ad62613
+        env:
+          # This is a debug keystore for now.
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_FILE: ${{ secrets.KEYSTORE_FILE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_KEY_ALIAS: ${{ secrets.KEYSTORE_KEY_ALIAS }}
+          KEYSTORE_KEY_PASSWORD: ${{ secrets.KEYSTORE_KEY_PASSWORD }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        with:
+          variant: release
+          sign: true
+          keystore-base64: ${{ env.KEYSTORE_BASE64 }}
+          keystore-store-file: ${{ env.KEYSTORE_FILE }}
+          keystore-store-password: ${{ env.KEYSTORE_PASSWORD }}
+          keystore-key-alias: ${{ env.KEYSTORE_KEY_ALIAS }}
+          keystore-key-password: ${{ env.KEYSTORE_KEY_PASSWORD }}
+          re-sign: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          validate-gradle-wrapper: false
+          rock-build-extra-params: '--extra-params="--no-daemon --build-cache --no-scan"'
+          comment-bot: false
+
+  e2e-tests:
+    name: E2E Tests (Shard ${{ matrix.shard-index }})
+    if: |
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'e2e') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'e2e'))
+    strategy:
+      fail-fast: false
+      matrix:
+        shard-index: [1, 2, 3, 4]
+    runs-on: app-e2e-runner
+    needs: build
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: e2e-android-${{ github.workflow }}-${{ github.ref }}-shard-${{ matrix.shard-index }}
+      cancel-in-progress: false
+
+    env:
+      SHARD_INDEX: ${{ matrix.shard-index }}
+      ANDROID_EMULATOR_API_LEVEL: 31
+      ANDROID_EMULATOR_PROFILE: pixel_6
+      ANDROID_EMULATOR_CORES: 4
+      ANDROID_EMULATOR_RAM_SIZE: 8192
+      ARTIFACTS_FOLDER: e2e-artifacts
+      RESULTS_FOLDER: e2e-results
+      ARCH: x86_64
+      ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL: 60
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Setup env key
+        uses: ./.github/actions/ssh/
+        with:
+          name: env
+          key: ${{ secrets.DEPLOY_PKEY_DOTENV_REPO }}
+
+      - name: Setup env
+        env:
+          SSH_AUTH_SOCK: /tmp/ssh_agent_env.sock
+        run: |
+          git clone git@github.com:rainbow-me/rainbow-env.git
+          mv rainbow-env/dotenv .env
+          rm -rf rainbow-env
+
+      - name: Install Maestro and Anvil
+        uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151 # v4.0.1
+        with:
+          install_args: maestro foundry
+
+      - name: Download and Unpack APK artifact
+        run: |
+          curl -L -H "Authorization: token ${{ github.token }}" -o artifact.zip "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/${{ needs.build.outputs.artifact-id }}/zip"
+          unzip artifact.zip -d downloaded-artifacts
+          ls -l downloaded-artifacts
+          APK_PATH=$(find downloaded-artifacts -name "*.apk" -print -quit)
+          echo "ARTIFACT_PATH_FOR_E2E=$APK_PATH" >> $GITHUB_ENV
+        shell: bash
+
+      - name: Setup Android Emulator
+        id: android-emulator
+        uses: ./.github/actions/android-emulator/
+        with:
+          api-level: ${{ env.ANDROID_EMULATOR_API_LEVEL }}
+          profile: ${{ env.ANDROID_EMULATOR_PROFILE }}
+          cores: ${{ env.ANDROID_EMULATOR_CORES }}
+          ram-size: ${{ env.ANDROID_EMULATOR_RAM_SIZE }}
+          arch: ${{ env.ARCH }}
+
+      - name: Run tests
+        uses: reactivecircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
+        id: e2e_test
+        with:
+          api-level: ${{ env.ANDROID_EMULATOR_API_LEVEL }}
+          target: google_apis_playstore
+          arch: ${{ env.ARCH }}
+          force-avd-creation: false
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          profile: ${{ env.ANDROID_EMULATOR_PROFILE }}
+          cores: ${{ env.ANDROID_EMULATOR_CORES }}
+          ram-size: ${{ env.ANDROID_EMULATOR_RAM_SIZE }}
+          script: ./scripts/e2e-android-ci.sh
+
+      - name: Upload artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: artifacts-${{ matrix.shard-index }}
+          path: ${{ env.ARTIFACTS_FOLDER }}
+
+      - name: Upload results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: e2e-results-${{ matrix.shard-index }}
+          path: ${{ env.RESULTS_FOLDER }}
+          if-no-files-found: warn
+
+  results:
+    name: E2E results
+    needs: e2e-tests
+    if: ${{ !cancelled() && needs.e2e-tests.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Setup Node
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version-file: '.node-version'
+
+      - name: Download shard results
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: e2e-results-*
+          merge-multiple: true
+          path: e2e-results
+
+      - name: Render summary
+        run: node tools/e2e-summary/index.ts e2e-results "$SHARD_TOTAL"
+
+  perf-tests:
+    name: Perf Tests
+    # Disabled pending a measurement strategy rethink. Single-run variance on
+    # Device Farm exceeds typical PR-scoped signal, and no consumer currently
+    # reads the develop perf JSON either. To be replaced by a scheduled
+    # sampling approach with baseline storage and distribution comparison.
+    if: false
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    needs: build
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    concurrency:
+      group: e2e-android-${{ github.workflow }}-${{ github.ref }}-perf
+      cancel-in-progress: true
+
+    env:
+      ARTIFACTS_FOLDER: e2e-artifacts
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Download and Unpack APK artifact
+        run: |
+          curl -L -H "Authorization: token ${{ github.token }}" -o artifact.zip "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/${{ needs.build.outputs.artifact-id }}/zip"
+          unzip artifact.zip -d downloaded-artifacts
+          ls -l downloaded-artifacts
+          APK_PATH=$(find downloaded-artifacts -name "*.apk" -print -quit)
+          echo "ARTIFACT_PATH_FOR_E2E=$APK_PATH" >> $GITHUB_ENV
+        shell: bash
+
+      - name: Run tests
+        run: ./scripts/e2e-android-perf-ci-aws.sh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_DEVICE_FARM_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_DEVICE_FARM_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: us-west-2
+          PROJECT_ARN: ${{ secrets.AWS_DEVICE_FARM_PROJECT_ARN }}
+          DEVICE_POOL_ARN: ${{ secrets.AWS_DEVICE_FARM_DEVICE_POOL_ARN }}
+          ARTIFACT_PATH_FOR_E2E: ${{ env.ARTIFACT_PATH_FOR_E2E }}
+          GITHUB_PR_NUMBER: ${{ env.PR_NUMBER }}
+
+      - name: Install Flashlight
+        if: github.event_name == 'pull_request'
+        run: |
+          curl https://get.flashlight.dev | bash
+
+      - name: Generate Report
+        if: github.event_name == 'pull_request'
+        run: ./scripts/e2e-android-perf-ci-report.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_PR_NUMBER: ${{ env.PR_NUMBER }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_COMMIT: ${{ github.sha }}
+
+      - name: Upload Device Farm Logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: device-farm-logs-${{ env.PR_NUMBER || github.ref_name }}
+          path: ${{ env.ARTIFACTS_FOLDER }}/logs
+
+      - name: Upload Current Perf JSON
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: perf-results-${{ env.PR_NUMBER || github.ref_name }}
+          path: ${{ env.ARTIFACTS_FOLDER }}/perf
+
+  notify-failure:
+    name: Notify Slack on failure
+    needs: [build, e2e-tests]
+    if: |
+      always() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/develop' &&
+      (needs.build.result == 'failure' || needs.e2e-tests.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Notify Slack
+        uses: ./.github/actions/slack-notify-failure
+        with:
+          slack-token: ${{ secrets.SLACK_BOT_TOKEN }}
+          channel-id: ${{ vars.SLACK_CHANNEL_ID_FRONTEND_ALERTS }}
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

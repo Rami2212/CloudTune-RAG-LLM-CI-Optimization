@@ -1,0 +1,162 @@
+name: Rails Build and Test
+
+on:
+  workflow_call:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  js-checks:
+    name: JS Lint/Typecheck
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v4
+    - run: npm install
+    - name: Run restricted eslint
+      run: |
+        npm run eslint -- \
+          --no-error-on-unmatched-pattern \
+          app/webpack/computer_vision/language \
+          "app/webpack/**/*.tsx" \
+          "app/webpack/**/*.ts" \
+          app/assets/javascripts/users/dashboard.js
+    - name: Run TypeScript type check
+      run: npm run typecheck
+
+  js-unit-tests:
+    name: JS Unit Tests
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v4
+    - run: npm install
+    - name: Run JS unit tests
+      run: npm run test:unit -- --ci
+
+  # WEB-1046: Might be worth considering building a container image for this job and reusing that
+  # instead of building the image for each matrix step.
+  build-and-test:
+    name: Build/Test
+    runs-on: ubuntu-22.04
+    services:
+      postgres:
+        image: postgis/postgis:17-3.6-alpine
+        env:
+          POSTGRES_USER: inaturalist
+          POSTGRES_PASSWORD: inaturalist
+          POSTGRES_DB: inaturalist_test
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+
+      qdrant:
+        image: qdrant/qdrant:v1.19.0
+        ports:
+          - 6333:6333
+          - 6334:6334
+        env:
+          QDRANT__SERVICE__API_KEY: 1234567890
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # Note that these letter prefix patterns must match existing files or
+        # Github will error out of the build
+        spec_pattern:
+          - spec/models/{a,b,c,d,e,f,g}*_spec.rb
+          - spec/models/{i,l,m}*_spec.rb
+          - spec/models/oauth*_spec.rb spec/models/observation_{f,b}*_spec.rb
+          - spec/models/observation_{g,l,p,r}*_spec.rb
+          - spec/models/observation_s*_spec.rb spec/models/observation_spec.rb spec/models/observation_p*_spec.rb
+          - spec/models/p{a,h,l,o}*_spec.rb
+          - spec/models/pr*_spec.rb
+          - spec/models/{q,s,u,w,y}*_spec.rb
+          - spec/models/taxon_{c,d,f,l,m,n,p,r,s}*_spec.rb
+          - spec/models/taxon_spec.rb spec/models/trip_*_spec.rb
+          - spec/controllers/{a,c,e,f,g,i,l,m}*_spec.rb
+          - spec/controllers/o*_spec.rb
+          - spec/controllers/{p,q,r,s,t,u,v,w}*_spec.rb
+          - spec/helpers spec/initializers spec/lib spec/views spec/features
+
+    steps:
+    - uses: actions/checkout@v5
+
+    - name: Configure sysctl limits
+      run: |
+        sudo swapoff -a
+        sudo sysctl -w vm.swappiness=1
+        sudo sysctl -w fs.file-max=262144
+        sudo sysctl -w vm.max_map_count=262144
+
+    - name: Runs Elasticsearch
+      uses: elastic/elastic-github-actions/elasticsearch@master
+      with:
+        stack-version: 8.15.3
+        security-enabled: false
+        plugins: analysis-kuromoji
+
+    - name: Ensure elasticsearch is reachable
+      run: |
+        curl --verbose --show-error http://localhost:9200
+
+    - name: Compute cache date
+      id: cache-date
+      run: echo "date=$(date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+    - name: Restore apt package cache
+      id: apt-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/apt-packages
+        key: apt-packages-${{ runner.os }}-${{ steps.cache-date.outputs.date }}-${{ hashFiles('.github/apt-packages.txt') }}
+
+    - name: Install dependencies
+      timeout-minutes: 10
+      run: |
+        sudo rm -f /var/lib/man-db/auto-update
+        sudo ln -sf /bin/true /usr/bin/mandb
+        if [ -d ~/apt-packages/archives ] && ls ~/apt-packages/archives/*.deb &>/dev/null; then
+          echo "Restoring cached packages and lists..."
+          sudo cp ~/apt-packages/archives/*.deb /var/cache/apt/archives/
+          sudo cp -a ~/apt-packages/lists/. /var/lib/apt/lists/
+        else
+          echo "Cache miss - downloading from mirror..."
+          sudo apt-get update --fix-missing
+        fi
+        xargs sudo apt-get install -y --no-install-recommends \
+          -o Acquire::Retries=5 \
+          -o Acquire::http::Timeout="15" \
+          < .github/apt-packages.txt
+
+    - name: Use Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        bundler-cache: true
+
+    - run: npm install
+    - run: npm run webpack
+
+    - name: Before script
+      run: ci/scripts/before_script.sh
+      env:
+        PGHOST: 0.0.0.0
+        PGUSER: postgres
+        PGPASSWORD: postgres
+        RAILS_ENV: test
+        TRAVIS: true
+        CI: true
+
+    - name: Run specs
+      run: bundle exec rspec ${{ matrix.spec_pattern }}
+      env:
+        PGHOST: 0.0.0.0
+        PGUSER: postgres
+        PGPASSWORD: postgres
+        RAILS_ENV: test
+        TRAVIS: true
+        TRAVIS_CI: true
+        CI: true
+
+    # WEB-1046: This is running for each matrix step (14x) when it should only be running once.
+    - name: Run restricted rubocop
+      run: bundle exec rubocop ./app/controllers/users ./app/controllers/admin ./app/es_indices

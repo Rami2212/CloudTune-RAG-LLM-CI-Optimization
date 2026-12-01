@@ -1,0 +1,121 @@
+name: Project Checks
+
+on:
+  merge_group:
+  pull_request:
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  quality:
+    name: Workflow, shell, and Nix quality
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/install-nix
+
+      - name: Lint and security-audit GitHub Actions
+        run: nix develop .#ci --command bash .github/scripts/check-workflows.sh
+
+      - name: Test evaluation benchmark CLI
+        run: bash nix/tests/benchmark-eval.sh
+
+      - name: Verify non-flake source
+        run: nix-instantiate --eval --strict --expr '(import ./npins).nixpkgs'
+
+      - name: Check Nix formatting
+        run: nix fmt -- --fail-on-change .
+
+  javascript:
+    name: JavaScript and documentation
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-bun
+
+      - name: Check TypeScript, docs, dead code, duplication, and formatting
+        run: bun run check
+
+      - name: Run JavaScript and TypeScript tests
+        run: bun run test
+
+  renovate-config:
+    name: Renovate configuration
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-bun
+        with:
+          working-directory: .github/renovate
+
+      - name: Validate Renovate configuration
+        run: >-
+          bun .github/renovate/node_modules/renovate/dist/config-validator.js
+          --strict --no-global .github/renovate.json
+
+  prepare-bun-deps:
+    name: Prepare Bun dependencies
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/install-nix
+
+      - uses: $/.github/actions/export-bun-deps
+
+  nix:
+    name: Nix
+    needs: prepare-bun-deps
+    permissions:
+      contents: read
+    uses: $/.github/workflows/nix-check.yaml
+
+  required:
+    name: CI required
+    if: ${{ !cancelled() }}
+    needs: [quality, javascript, renovate-config, prepare-bun-deps, nix]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    permissions: {}
+    cache-mode: none
+    steps:
+      - name: Require every check to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq --raw-output 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq --exit-status 'all(.[]; .result == "success")' <<< "$RESULTS"

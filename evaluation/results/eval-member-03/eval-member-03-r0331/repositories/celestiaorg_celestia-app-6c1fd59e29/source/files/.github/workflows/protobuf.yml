@@ -1,0 +1,106 @@
+name: Protobuf
+# Protobuf runs buf (https://buf.build/) lint and check-breakage, and verifies
+# that the committed generated code matches the output of `make proto-gen`.
+# This workflow is only run when a .proto file, a generated file, or part of the
+# proto toolchain has been changed.
+on:
+  pull_request:
+    paths:
+      - "proto/**"
+      - "**/*.pb.go"
+      - "**/*.pb.gw.go"
+      - "Makefile"
+      - "scripts/protocgen.sh"
+      - ".github/workflows/protobuf.yml"
+  merge_group:
+
+permissions:
+  contents: read
+
+# Cancel superseded runs on the same PR. Pushes to branches get a unique group
+# (run_id), so post-merge runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # GitHub does not support native path filters on merge_group, so use
+  # dorny/paths-filter to detect proto changes and gate the downstream jobs. On
+  # pull_request the native path filter already handles this, but the changes
+  # job is harmless and keeps the logic consistent.
+  changes:
+    runs-on: ${{ github.event_name != 'pull_request' && vars.TRUSTED_CI_RUNNER || 'ubuntu-latest' }}
+    outputs:
+      proto: ${{ steps.filter.outputs.proto }}
+      protogen: ${{ steps.filter.outputs.protogen }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d #v4.0.3
+        id: filter
+        with:
+          filters: |
+            proto:
+              - 'proto/**'
+            protogen:
+              - 'proto/**'
+              - '**/*.pb.go'
+              - '**/*.pb.gw.go'
+              - 'Makefile'
+              - 'scripts/protocgen.sh'
+              - '.github/workflows/protobuf.yml'
+
+  lint:
+    needs: changes
+    if: needs.changes.outputs.proto == 'true'
+    runs-on: ${{ github.event_name != 'pull_request' && vars.TRUSTED_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: bufbuild/buf-setup-action@v1.50.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: bufbuild/buf-lint-action@v1
+        with:
+          input: "proto"
+
+  break-check:
+    needs: changes
+    if: needs.changes.outputs.proto == 'true'
+    runs-on: ${{ github.event_name != 'pull_request' && vars.TRUSTED_CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: bufbuild/buf-setup-action@v1.50.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: bufbuild/buf-breaking-action@v1
+        with:
+          input: "proto"
+          against: >-
+            https://github.com/${{ github.repository }}.git#branch=${{
+            github.event.pull_request.base.ref || 'main' }},subdir=proto
+
+  # Regenerate the protobuf code and fail if it differs from what is committed.
+  # This catches hand-edits to generated files and .proto changes that were not
+  # accompanied by a `make proto-gen`.
+  gen-check:
+    needs: changes
+    if: needs.changes.outputs.protogen == 'true'
+    runs-on: ${{ github.event_name != 'pull_request' && vars.TRUSTED_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e #v7.0.0
+        with:
+          go-version-file: "go.mod"
+      - run: make proto-deps
+      - run: make proto-gen
+      - name: Check that generated code matches committed code
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::Generated protobuf code does not match the committed code."
+            echo ">> Run 'make proto-gen' and commit the result."
+            git status --porcelain
+            git --no-pager diff
+            exit 1
+          fi
+          echo "Generated protobuf code is up to date."

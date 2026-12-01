@@ -1,0 +1,104 @@
+# https://scan.coverity.com/projects/libspdm
+
+name: Coverity Scan
+
+on:
+    workflow_dispatch:
+      inputs:
+        build:
+          type: choice
+          description: 'Build Type'
+          required: true
+          options:
+            - 'Release'
+            - 'Debug'
+        transcript:
+          type: choice
+          description: 'LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT Value'
+          required: true
+          options:
+            - '0'
+            - '1'
+
+permissions:
+  contents: read
+
+env:
+  # git has no transfer timeout, so a connection that stalls leaves a clone or
+  # fetch waiting until the job times out. Abort any git transfer that stays
+  # below 1000 bytes per second for 60 seconds instead, so that it is retried.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
+jobs:
+  coverity:
+    # Pinned so that the compiler stays one that the Coverity release supports.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        # Nothing after this step needs to talk to the repository.
+        persist-credentials: false
+
+    - name: Fetch submodules
+      run: |
+        # Retry rather than fail the run on a transient fetch error.
+        fetch() {
+          local path=$1
+          shift
+          for attempt in 1 2 3; do
+            if git submodule update --init "$@" "$path"; then
+              return 0
+            fi
+            echo "fetch of $path failed, attempt $attempt"
+            sleep $((attempt * 15))
+          done
+          return 1
+        }
+
+        fetch unit_test/cmockalib/cmocka --depth 1 --recursive
+        # libspdm builds Mbed TLS from the pinned commit's source alone, so
+        # neither its history nor its own submodules are fetched.
+        fetch os_stub/mbedtlslib/mbedtls --depth 1
+
+    - name: Download, Build, and Submit
+      shell: bash
+      env:
+        COVERITY_SCAN_TOKEN: ${{ secrets.COVERITY_SCAN_TOKEN }}
+      run: |
+        # The token goes to curl on stdin so that it is on no command line.
+        # --fail-with-body makes an HTTP error from Coverity fail the step.
+        printf '%s' "$COVERITY_SCAN_TOKEN" |
+          curl --fail-with-body https://scan.coverity.com/download/cxx/linux64/ \
+               --data-urlencode "token@-" --data "project=libspdm" \
+               --output cov-analysis.tar.gz
+        mkdir cov-analysis
+        tar -C ./cov-analysis -xzf cov-analysis.tar.gz --strip-components=1
+        PATH=$PATH:$(pwd)/cov-analysis/bin
+        mkdir build
+        cd build
+        # CHECK_MACRO rejects an illegal configuration at compile time.
+        cmake -E env CFLAGS="-DLIBSPDM_CHECK_MACRO=1 -DLIBSPDM_FIPS_MODE=1 -DLIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT=${{ inputs.transcript }}" cmake -DTOOLCHAIN=GCC -DTARGET=${{ inputs.build }} -DCRYPTO=mbedtls ..
+        cov-build --dir cov-int make -j`nproc` 2>&1 | tee cov-build.log
+        # A compiler that this Coverity release cannot capture still builds, so
+        # check that every compilation unit is ready for analysis.
+        if ! grep -q 'C/C++ compilation units (100%) are ready for analysis' cov-build.log; then
+          echo "::error::cov-build did not capture every compilation unit"
+          exit 1
+        fi
+        tar czf libspdm.tgz cov-int
+        printf '%s' "$COVERITY_SCAN_TOKEN" |
+          curl --fail-with-body --form "token=<-" \
+               --form email=sbellock@nvidia.com \
+               --form file=@libspdm.tgz \
+               --form version="$GITHUB_SHA" \
+               --form description="${{ inputs.build }} build" \
+               https://scan.coverity.com/builds?project=libspdm | tee upload.log
+        # Coverity Scan refuses some uploads without an HTTP error, such as one
+        # made while an earlier build is still queued for analysis.
+        if ! grep -q 'Build successfully submitted' upload.log; then
+          echo "::error::Coverity Scan did not accept the build"
+          exit 1
+        fi
