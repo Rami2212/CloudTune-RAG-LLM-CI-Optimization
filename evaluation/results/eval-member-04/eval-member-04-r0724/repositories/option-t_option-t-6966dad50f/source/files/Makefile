@@ -1,0 +1,155 @@
+INNER_PACKAGES_DIR := $(CURDIR)/packages
+MAIN_PKG := $(INNER_PACKAGES_DIR)/option-t
+
+DIST_DIR := $(MAIN_PKG)/__dist
+
+NODE_BIN := node
+NPM_MOD_DIR := $(CURDIR)/node_modules
+NPM_BIN := $(NPM_MOD_DIR)/.bin
+PNPM_CMD := pnpm
+
+PROJECT_TURBO_DIR := $(CURDIR)/.turbo
+
+all: help
+
+help:
+	@echo "Specify the task"
+	@grep -E '^[0-9a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
+	@exit 1
+
+###########################
+# Setup
+###########################
+.PHONY: install
+install: ## Install dependencies.
+	$(PNPM_CMD) install
+
+
+###########################
+# Clean
+###########################
+CLEAN_TARGETS := \
+	repo_root \
+    main_pkg \
+
+.PHONY: clean
+clean: $(addprefix clean_, $(CLEAN_TARGETS)) ## Clean up generated items.
+
+.PHONY: clean_main_pkg
+clean_main_pkg:
+	$(MAKE) clean -C $(MAIN_PKG)
+
+.PHONY: clean_repo_root
+clean_repo_root: clean_turborepo_cache
+
+.PHONY: clean_turborepo_cache
+clean_turborepo_cache:
+	$(NODE_BIN) $(CURDIR)/tools/rm_dir.js $(PROJECT_TURBO_DIR) --force
+
+
+###########################
+# Build
+###########################
+.PHONY: build
+build:
+	$(NPM_BIN)/turbo run build
+
+
+###########################
+# Lint
+###########################
+.PHONY: lint
+lint: eslint ## Run all lints
+
+.PHONY: eslint
+eslint:
+	$(NPM_BIN)/eslint $(CURDIR)/
+
+.PHONY: eslint_fix
+eslint_fix: ## Apply ESLint's `--fix` mode
+	$(NPM_BIN)/eslint --fix $(CURDIR)/
+
+.PHONY: typecheck
+typecheck: ## Check static types.
+	$(NPM_BIN)/turbo run typecheck
+
+
+###########################
+# Test
+###########################
+.PHONY: test_unittest
+test_unittest: ## Build and run unit tests
+	$(NPM_BIN)/turbo run test --filter './packages/api_tests'
+
+.PHONY: test_api_typing
+test_api_typing: ## Build and run api typing tests
+	$(NPM_BIN)/turbo run test --filter './packages/api_typing_tests'
+
+.PHONY: test_import_types
+test_import_types: ## Build and run type import tests
+	$(NPM_BIN)/turbo run test --filter './packages/test_module_*'
+
+.PHONY: test_unittest_with_update_snapshots
+test_unittest_with_update_snapshots: ## Run unit tests only with updating snapshots.
+	$(NPM_BIN)/turbo run test:update-snapshots --filter './packages/api_tests'
+
+.PHONY: test_package_json_exports_field_format
+test_package_json_exports_field_format:
+	$(MAKE) $@ -C $(MAIN_PKG)
+
+.PHONY: test_distribution_contain_all
+test_distribution_contain_all:
+	$(MAKE) $@ -C $(MAIN_PKG)
+
+.PHONY: run_test_distribution_contain_all
+run_test_distribution_contain_all: ## Run the test that check to contain expected items all. 
+	$(MAKE) $@ -C $(MAIN_PKG)
+
+.PHONY: run_test_distribution_contain_all
+run_test_distribution_contain_all_with_update_snapshots: ## Run the test that check to contain expected items all with updating snapshots.
+	$(MAKE) $@ -C $(MAIN_PKG)
+
+.PHONY: run_test_all
+run_test_all: # Run all tests
+	$(NPM_BIN)/turbo run test
+
+
+###########################
+# Tools
+###########################
+.PHONY: generate_import_path_list_md
+generate_import_path_list_md: ## Generate all public import paths to docs/import_path.md
+	$(MAKE) $@ -C $(MAIN_PKG)
+
+.PHONY: format
+format: ## Apply formatters
+	$(NPM_BIN)/prettier --write $(CURDIR)
+
+.PHONY: format_check
+format_check: ## Check code formatting
+	$(NPM_BIN)/prettier --check $(CURDIR)
+
+.PHONY: prepublish
+prepublish:
+	$(MAKE) $@ -C $(MAIN_PKG)
+	$(MAKE) run_test_all -C $(CURDIR)
+
+.PHONY: publish
+publish: ## Run some commands for 'npm publish'
+	$(MAKE) $@ -C $(MAIN_PKG)
+
+.PHONY: git_diff
+git_diff: ## Test whether there is no committed changes.
+	git diff --exit-code
+
+.PHONY: version_major
+version_major: ## Alias to run `pnpm version major`.
+	$(PNPM_CMD) version major --no-git-tag-version --recursive
+
+.PHONY: version_minor
+version_minor: ## Alias to run `pnpm version minor`.
+	$(PNPM_CMD) version minor --no-git-tag-version --recursive
+
+.PHONY: version_patch
+version_patch: ## Alias to run `pnpm version patch`.
+	$(PNPM_CMD) version patch --no-git-tag-version --recursive
