@@ -1,0 +1,110 @@
+name: Deploy documentation
+
+on:
+  push:
+    branches:
+      - develop
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up pnpm and Node.js
+        uses: pnpm/setup@v3
+        with:
+          working-directory: docs
+          runtime: node@26
+          cache: true
+          require-lockfile: true
+      - name: Build
+        run: pnpm build
+      - name: Deploy to SFTP
+        if: github.ref == 'refs/heads/develop'
+        env:
+          SFTP_HOST: ${{ secrets.SFTP_HOST }}
+          SFTP_USERNAME: ${{ secrets.SFTP_USERNAME }}
+          SFTP_KEY: ${{ secrets.SFTP_KEY }}
+          SFTP_KNOWN_HOSTS: ${{secrets.SFTP_KNOWN_HOSTS}}
+        run: |
+          echo "$SFTP_KEY" > sftp_key
+          chmod 600 sftp_key
+          echo "$SFTP_KNOWN_HOSTS" > known_hosts
+          chmod 600 known_hosts
+          rsync -avz --delete -e "ssh -i sftp_key -o UserKnownHostsFile=known_hosts" dist/ $SFTP_USERNAME@$SFTP_HOST:/var/www/flow.linwood
+  web:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: app
+    env:
+      TZ: UTC
+    steps:
+      - name: ⬆️ Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set source timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          flutter-version-file: app/pubspec.yaml
+          cache: true
+          pub-cache-path: ${{ github.workspace }}/.offline-build/web/pub-cache
+      - name: Install helper dependencies
+        run: dart pub get -C ../tools --enforce-lockfile
+      - name: Get Git Commit Hash
+        run: echo "GIT_HASH=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Set flavor
+        if: github.ref != 'refs/heads/main'
+        run: |
+          cp -rf web_nightly/. web/
+          echo "FLOW_FLAVOR=nightly" >> $GITHUB_ENV
+          echo "WEB_DIR=preview" >> $GITHUB_ENV
+      - name: Set flavor
+        if: github.ref == 'refs/heads/main'
+        run: |
+          echo "FLOW_FLAVOR=stable" >> $GITHUB_ENV
+          echo "WEB_DIR=web" >> $GITHUB_ENV
+      - name: Build and prepare offline web dependencies
+        run: |
+          web_build_flavor=production
+          if [[ "$FLOW_FLAVOR" == nightly ]]; then web_build_flavor=nightly; fi
+          dart ../tools/build_offline.dart prepare --platform web --flavor "$web_build_flavor" \
+            --dart-define="flavor=$FLOW_FLAVOR" --dart-define="version=$GIT_HASH"
+      - name: Build web without network access
+        run: |
+          sudo unshare --net -- bash -euc '
+            ip link set lo up
+            exec runuser -u "$1" -- env PATH="$4" "$2" ../tools/build_offline.dart build --platform web --flutter "$3"
+          ' offline-build "$(id -un)" "$(command -v dart)" "$(command -v flutter)" "$PATH"
+      - name: Deploy to SFTP
+        if: github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main'
+        env:
+          SFTP_HOST: ${{ secrets.SFTP_HOST }}
+          SFTP_USERNAME: ${{ secrets.SFTP_USERNAME }}
+          SFTP_KEY: ${{ secrets.SFTP_KEY }}
+          SFTP_KNOWN_HOSTS: ${{secrets.SFTP_KNOWN_HOSTS}}
+        run: |
+          echo "$SFTP_KEY" > sftp_key
+          chmod 600 sftp_key
+          echo "$SFTP_KNOWN_HOSTS" > known_hosts
+          chmod 600 known_hosts
+          rsync -avz --delete -e "ssh -i sftp_key -o UserKnownHostsFile=known_hosts" build/web/ $SFTP_USERNAME@$SFTP_HOST:/var/www/$WEB_DIR.flow.linwood

@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Use the same checks as PRs, but require the full supported-platform matrix
+  # before creating, building, or publishing a release.
+  test:
+    permissions:
+      contents: read
+    # Keep the established local-workflow syntax for actionlint compatibility.
+    uses: ./.github/workflows/test.yml # zizmor: ignore[self-repository]
+    with:
+      all-platforms: true
+
+  prep-release:
+    needs: test
+    runs-on: ${{ case(vars.LINUX_RUNNER_SMALL != '', vars.LINUX_RUNNER_SMALL, 'ubuntu-slim') }}
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create draft release
+        run: |
+          gh release create ${TAG} --draft=true --target ${{ github.sha }} --title ${TAG}
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+
+  build:
+    needs: prep-release
+    strategy:
+      matrix:
+        include:
+          - name: linux
+            arch: amd64
+            runner: ubuntu-24.04
+            rust_abi: unknown-linux-gnu
+            rust_arch: x86_64
+
+          - name: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            rust_abi: unknown-linux-gnu
+            rust_arch: aarch64
+
+          - name: darwin
+            arch: amd64
+            runner: macos-26-intel
+            rust_abi: apple-darwin
+            rust_arch: x86_64
+
+          - name: darwin
+            arch: arm64
+            runner: macos-26
+            rust_abi: apple-darwin
+            rust_arch: aarch64
+
+          - name: windows
+            arch: amd64
+            runner: windows-2025
+            rust_abi: pc-windows-msvc
+            rust_arch: x86_64
+            extension: .exe
+
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup target add ${{ matrix.rust_arch }}-${{ matrix.rust_abi }}
+
+      # Only the `viceroy` binary is packaged, so build just that package
+      # (which pulls in `viceroy-lib` as a dependency). `--workspace` would
+      # also try to build `test-fixtures`, which only compiles for wasm.
+      - name: Build
+        run: |
+          cargo build --profile=release-lto-stripped -p viceroy --locked --target=${{ matrix.rust_arch }}-${{ matrix.rust_abi }}
+
+      - name: Package
+        run: |
+          cd target/${{ matrix.rust_arch }}-${{ matrix.rust_abi }}/release-lto-stripped
+          tar czf viceroy_${TAG}_${{ matrix.name }}-${{ matrix.arch }}.tar.gz viceroy${{ matrix.extension }}
+        env:
+          TAG: ${{ github.ref_name }}
+
+      - name: Upload to release
+        run: |
+          gh release upload ${TAG} target/${{ matrix.rust_arch }}-${{ matrix.rust_abi }}/release-lto-stripped/viceroy_${TAG}_${{ matrix.name }}-${{ matrix.arch }}.tar.gz --clobber
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+
+  publish:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Publish release
+        run: |
+          gh release edit ${TAG} --draft=false
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+
+  publish-lib:
+    needs: build
+    if: github.event_name == 'push'
+    permissions:
+      id-token: write
+      contents: read
+    uses: fastly/devex-reusable-workflows/.github/workflows/publish-rust-crates-io-v1.yml@main
+    with:
+      crate_name: viceroy-lib
+      expected_version: ${{ github.ref_name }}
+      # Build the adapter binaries before publishing, since they
+      # are not committed.
+      # These binaries are gitignored, but cargo publish treats
+      # something in `include` as tracked and will think
+      # the working directory is dirty, so we need to
+      # set the `allow_dirty` flag.
+      pre_publish_command: make package-adapter
+      allow_dirty: true
+
+  publish-bin:
+    needs: publish-lib
+    if: github.event_name == 'push'
+    permissions:
+      id-token: write
+      contents: read
+    uses: fastly/devex-reusable-workflows/.github/workflows/publish-rust-crates-io-v1.yml@main
+    with:
+      crate_name: viceroy
+      expected_version: ${{ github.ref_name }}

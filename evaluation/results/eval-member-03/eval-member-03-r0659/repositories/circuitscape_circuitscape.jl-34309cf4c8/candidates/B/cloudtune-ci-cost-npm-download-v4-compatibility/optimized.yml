@@ -1,0 +1,159 @@
+# Optimized by ci-cost (https://github.com/mariotavarez/ci-cost)
+# Applied 1 optimization:
+# - [HIGH] Add pip dependency cache to "docs" job
+# Estimated savings: ~3 min/run
+#
+name: CI
+env:
+  JULIA_NUM_THREADS: 4
+on:
+  pull_request:
+    branches:
+      - master
+  push:
+    branches:
+      - master
+    tags: '*'
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # Minimum supported Julia with core dependencies only: CG+AMG and CHOLMOD
+  # in both precisions, native .asc I/O; GeoTIFF fixtures are skipped. Julia 1
+  # is covered on every platform by the extension jobs below, which run the
+  # same suite plus more.
+  test:
+    name: Julia ${{ matrix.version }} - ${{ matrix.os }} - core - ${{ github.event_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: 'min'
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v3
+        with:
+          # A job that fails partway through can leave the depot with a
+          # package resolved but not installed; saving that depot poisons
+          # every later run on the same ref (seen on #508, Windows).
+          save-always: false
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: julia-actions/julia-runtest@v1
+        with:
+          coverage: false
+
+  # Core suite plus every extension available on the platform: Pardiso needs
+  # MKL (x86), Accelerate needs macOS, GDAL runs everywhere so the GeoTIFF
+  # fixtures are covered. The Ubuntu job is the only one that reports
+  # coverage.
+  test-extensions:
+    name: Julia 1 - ${{ matrix.os }} - core + ${{ matrix.label }} - ${{ github.event_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            packages: '"Pardiso", "ArchGDAL"'
+            label: Pardiso, GDAL
+            coverage: true
+          - os: windows-latest
+            packages: '"Pardiso", "ArchGDAL"'
+            label: Pardiso, GDAL
+            coverage: false
+          - os: macOS-latest
+            packages: '"AppleAccelerate", "ArchGDAL"'
+            label: Accelerate, GDAL
+            coverage: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+        with:
+          # A job that fails partway through can leave the depot with a
+          # package resolved but not installed; saving that depot poisons
+          # every later run on the same ref (seen on #508, Windows).
+          save-always: false
+      - run: |
+          julia --project -e '
+            using Pkg
+            Pkg.add([${{ matrix.packages }}])
+            Pkg.test(coverage=${{ matrix.coverage }})'
+      - uses: julia-actions/julia-processcoverage@v1
+        if: matrix.coverage
+      - uses: codecov/codecov-action@v7
+        if: matrix.coverage
+        with:
+          file: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  # Downstream: Omniscape.jl drives Circuitscape's moving-window kernel and
+  # compares against its own reference outputs, so a change that alters
+  # results in a path it uses fails here. Runs Omniscape's test suite with
+  # this checkout developed into the environment. Not required for merging
+  # yet: a failure here on a Circuitscape change that is intended may mean
+  # Omniscape's fixtures need updating instead.
+  downstream-omniscape:
+    name: Downstream - Omniscape.jl - ${{ github.event_name }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: Circuitscape/Omniscape.jl
+          ref: main
+          path: downstream/Omniscape
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+        with:
+          # A job that fails partway through can leave the depot with a
+          # package resolved but not installed; saving that depot poisons
+          # every later run on the same ref (seen on #508, Windows).
+          save-always: false
+      - run: |
+          julia --project=downstream -e '
+            using Pkg
+            Pkg.develop(PackageSpec(path=pwd()))
+            Pkg.develop(PackageSpec(path="downstream/Omniscape"))
+            Pkg.test("Omniscape")'
+
+  docs:
+    name: Documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+        with:
+          # A job that fails partway through can leave the depot with a
+          # package resolved but not installed; saving that depot poisons
+          # every later run on the same ref (seen on #508, Windows).
+          save-always: false
+      - run: |
+          julia --project=docs -e '
+            using Pkg
+            Pkg.develop(PackageSpec(path=pwd()))
+            Pkg.instantiate()'
+      - name: Install PDF dependencies
+        run: pip install Pygments
+      - name: Build PDF
+        run: julia --project=docs docs/make_pdf.jl
+      - name: Build and deploy HTML docs
+        run: |
+          cp docs/build/Circuitscape.jl.pdf docs/src/assets/
+          julia --project=docs docs/make.jl
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCUMENTER_KEY: ${{ secrets.DOCUMENTER_KEY }}
