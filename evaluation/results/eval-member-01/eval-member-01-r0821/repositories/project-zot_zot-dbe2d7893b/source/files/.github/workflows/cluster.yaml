@@ -1,0 +1,310 @@
+name: "Clustering test"
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches: [main]
+  release:
+    types:
+      - published
+
+permissions: read-all
+
+jobs:
+  build-binaries:
+    name: Build zot and zb (linux/amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-zot-binaries
+        with:
+          make-targets: binary bench
+          artifact-path: bin/
+
+  cluster-minio:
+    name: Stateless zot with minio (${{ matrix.backend }})
+    needs: build-binaries
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        backend: [bolt, redis]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          cd $GITHUB_WORKSPACE
+          sudo apt-get update
+          skopeo -v
+
+          # install haproxy
+          sudo apt-get install haproxy
+
+      - name: Setup minio service
+        run: |
+            docker run -d -p 9000:9000 --name minio \
+                -e "MINIO_ACCESS_KEY=minioadmin" \
+                -e "MINIO_SECRET_KEY=minioadmin" \
+                -v /tmp/data:/data \
+                -v /tmp/config:/root/.minio \
+                --health-cmd "curl http://localhost:9000/minio/health/live" \
+                ghcr.io/project-zot/ci-images/minio:RELEASE.2024-07-16T23-46-41Z server /data
+      - name: Install py minio
+        run: pip3 install minio==7.2.18
+
+      - name: Wait for minio to come up
+        run: |
+          curl --connect-timeout 5 \
+            --max-time 120 \
+            --retry 12 \
+            --retry-max-time 120 \
+            'http://localhost:9000/minio/health/live'
+
+      - name: Setup redis service
+        if: matrix.backend == 'redis'
+        run: |
+            docker run -d -p 6379:6379 --name redis \
+                --health-cmd "redis-cli ping" \
+                --health-interval 10s \
+                --health-timeout 5s \
+                --health-retries 5 \
+                ghcr.io/project-zot/ci-images/redis:7.4.2
+
+      - name: Create minio bucket
+        run: |
+            python3 - <<'EOF'
+            from minio import Minio
+
+            try:
+                minio = Minio(
+                    'localhost:9000',
+                    access_key='minioadmin',
+                    secret_key='minioadmin',
+                    secure=False
+                )
+            except Exception as ex:
+                raise
+
+            minio.make_bucket('zot-storage')
+            print(f'{minio.list_buckets()}')
+            EOF
+
+      - name: Run haproxy
+        run: |
+            sudo haproxy -d -f examples/cluster/haproxy.cfg -D
+            sleep 10
+
+      - name: Prepare configuration files
+        run: |
+            if [ "${{ matrix.backend }}" = "redis" ]; then
+              src=test/cluster/config-minio-redis.json
+            else
+              src=test/cluster/config-minio.json
+            fi
+            cp "$src" test/cluster/config-minio1.json
+            sed -i 's/8081/8081/g' test/cluster/config-minio1.json
+            sed -i 's/\/tmp\/zot/\/tmp\/zot1/g' test/cluster/config-minio1.json
+            sed -i 's/\/dev\/null/\/tmp\/zot1.log/g' test/cluster/config-minio1.json
+            cp "$src" test/cluster/config-minio2.json
+            sed -i 's/8081/8082/g' test/cluster/config-minio2.json
+            sed -i 's/\/tmp\/zot/\/tmp\/zot2/g' test/cluster/config-minio2.json
+            sed -i 's/\/dev\/null/\/tmp\/zot2.log/g' test/cluster/config-minio2.json
+            cp "$src" test/cluster/config-minio3.json
+            sed -i 's/8081/8083/g' test/cluster/config-minio3.json
+            sed -i 's/\/tmp\/zot/\/tmp\/zot3/g' test/cluster/config-minio3.json
+            sed -i 's/\/dev\/null/\/tmp\/zot3.log/g' test/cluster/config-minio3.json
+
+      - name: Free up disk space
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # main
+        with:
+          # This might remove tools that are actually needed, if set to "true" but frees about 6 GB
+          tool-cache: true
+          # All of these default to true, but feel free to set to "false" if necessary for your workflow
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+
+      - uses: ./.github/actions/install-prebuilt-binaries
+        with:
+          with-runtime-deps: "false"
+      - name: Fetch oras
+        run: |
+          # OS/ARCH avoid Makefile `go env` for the oras curl URL; $PWD matches $(ORAS).
+          OS=linux ARCH=amd64 make "$PWD/hack/tools/bin/oras"
+          chmod +x hack/tools/bin/oras
+
+      - name: Run push-pull tests
+        run: |
+            ./bin/zot-linux-amd64 serve test/cluster/config-minio1.json &
+            ./bin/zot-linux-amd64 serve test/cluster/config-minio2.json &
+            ./bin/zot-linux-amd64 serve test/cluster/config-minio3.json &
+            sleep 10
+
+            # ensure the instances are online
+            curl --connect-timeout 3 --max-time 5 --retry 60 --retry-delay 1 --retry-max-time 120 --retry-connrefused http://localhost:8081/v2/
+            curl --connect-timeout 3 --max-time 5 --retry 60 --retry-delay 1 --retry-max-time 120 --retry-connrefused http://localhost:8082/v2/
+            curl --connect-timeout 3 --max-time 5 --retry 60 --retry-delay 1 --retry-max-time 120 --retry-connrefused http://localhost:8083/v2/
+
+            # run tests
+            skopeo --debug copy --format=oci --dest-tls-verify=false docker://ghcr.io/project-zot/golang:1.20 docker://localhost:8080/golang:1.20
+            skopeo --debug copy --src-tls-verify=false docker://localhost:8080/golang:1.20 oci:golang:1.20
+            echo "{\"name\":\"foo\",\"value\":\"bar\"}" > config.json
+            echo "hello world" > artifact.txt
+            export PATH=$PATH:$PWD/hack/tools/bin
+            oras push --plain-http localhost:8080/hello-artifact:v2 \
+                --config config.json:application/vnd.acme.rocket.config.v1+json \
+                    artifact.txt:text/plain -d -v
+            rm -f artifact.txt # first delete the file
+            oras pull --plain-http localhost:8080/hello-artifact:v2 -d -v
+            grep -q "hello world" artifact.txt  # should print "hello world"
+            if [ $? -ne 0 ]; then \
+              killall --wait -r zot-*; \
+              exit 1; \
+            fi
+        env:
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+
+      - name: Kill zot and collect logs for push-pull tests
+        if: always()
+        run: |
+            echo "killing zot instances"
+            killall --wait -r zot-*
+
+            # archive logs
+            zip logs-push-pull-${{ matrix.backend }}.zip /tmp/*.log -r
+
+            # clean zot storage
+            sudo rm -rf /tmp/data/zot-storage/zot
+            # clean zot cache and metadb
+            if [ "${{ matrix.backend }}" = "redis" ]; then
+              docker exec redis redis-cli FLUSHDB
+            else
+              sudo rm -rf /tmp/zot*/
+            fi
+            # clean zot logs
+            rm /tmp/*.log
+
+      - name: Upload zot logs for push-pull tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-push-pull-${{ matrix.backend }}
+          path: logs-push-pull-${{ matrix.backend }}.zip
+          if-no-files-found: error
+
+      - name: Run benchmark with --src-cidr arg
+        run: |
+            ./bin/zot-linux-amd64 serve test/cluster/config-minio1.json &
+            ./bin/zot-linux-amd64 serve test/cluster/config-minio2.json &
+            ./bin/zot-linux-amd64 serve test/cluster/config-minio3.json &
+            sleep 10
+
+            # ensure the instances are online
+            curl --connect-timeout 3 --max-time 5 --retry 60 --retry-delay 1 --retry-max-time 120 --retry-connrefused http://localhost:8081/v2/
+            curl --connect-timeout 3 --max-time 5 --retry 60 --retry-delay 1 --retry-max-time 120 --retry-connrefused http://localhost:8082/v2/
+            curl --connect-timeout 3 --max-time 5 --retry 60 --retry-delay 1 --retry-max-time 120 --retry-connrefused http://localhost:8083/v2/
+
+            # run zb with --src-cidr
+            bin/zb-linux-amd64 -c 10 -n 50 -o ci-cd --max-timeout-failures 1 --src-cidr 127.0.0.0/8 http://localhost:8080
+        env:
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+
+      - name: Kill zot and collect logs for cidr tests
+        if: always()
+        run: |
+            echo "killing zot instances"
+            killall --wait -r zot-*
+
+            # archive logs
+            zip logs-src-cidr-${{ matrix.backend }}.zip /tmp/*.log -r
+
+            # clean zot storage
+            sudo rm -rf /tmp/data/zot-storage/zot
+            # clean zot cache and metadb
+            if [ "${{ matrix.backend }}" = "redis" ]; then
+              docker exec redis redis-cli FLUSHDB
+            else
+              sudo rm -rf /tmp/zot*/
+            fi
+            # clean zot logs
+            rm /tmp/*.log
+
+      - name: Upload zot logs for cidr tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-src-cidr-${{ matrix.backend }}
+          path: logs-src-cidr-${{ matrix.backend }}.zip
+          if-no-files-found: error
+
+      - name: Run benchmark with --src-ips arg
+        run: |
+            ./bin/zot-linux-amd64 serve test/cluster/config-minio1.json &
+            ./bin/zot-linux-amd64 serve test/cluster/config-minio2.json &
+            ./bin/zot-linux-amd64 serve test/cluster/config-minio3.json &
+            sleep 10
+
+            # ensure the instances are online
+            curl --connect-timeout 3 --max-time 5 --retry 60 --retry-delay 1 --retry-max-time 120 --retry-connrefused http://localhost:8081/v2/
+            curl --connect-timeout 3 --max-time 5 --retry 60 --retry-delay 1 --retry-max-time 120 --retry-connrefused http://localhost:8082/v2/
+            curl --connect-timeout 3 --max-time 5 --retry 60 --retry-delay 1 --retry-max-time 120 --retry-connrefused http://localhost:8083/v2/
+
+            # run zb with --src-ips
+            bin/zb-linux-amd64 -c 10 -n 50 -o ci-cd --max-timeout-failures 1 --src-ips 127.0.0.2,127.0.0.3,127.0.0.4,127.0.0.5,127.0.0.6,127.0.12.5,127.0.12.6 http://localhost:8080
+        env:
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+
+      - name: Kill zot and collect logs for src-ips tests
+        if: always()
+        run: |
+            echo "killing zot instances"
+            killall --wait -r zot-*
+
+            # archive logs
+            zip logs-src-ips-${{ matrix.backend }}.zip /tmp/*.log -r
+
+      - name: Upload zot logs for src-ips tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-src-ips-${{ matrix.backend }}
+          path: logs-src-ips-${{ matrix.backend }}.zip
+          if-no-files-found: error
+
+      - name: Download previous benchmark data
+        uses: ./.github/actions/restore-benchmark-baseline
+        with:
+          workflow: cluster.yaml
+          artifact-name: benchmark-baseline-cluster-${{ matrix.backend }}
+      # Run `github-action-benchmark` action
+      - name: Store benchmark result
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          # What benchmark tool the output.txt came from
+          tool: 'customBiggerIsBetter'
+          # Where the output from the benchmark tool is stored
+          output-file-path: ci-cd.json
+          # Where the previous data file is stored
+          external-data-json-path: ./cache/benchmark-data.json
+          # Workflow will fail when an alert happens
+          fail-on-alert: true
+          # Show data in the job summary
+          summary-always: true
+      - name: Upload benchmark baseline
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-baseline-cluster-${{ matrix.backend }}
+          path: ./cache/benchmark-data.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90

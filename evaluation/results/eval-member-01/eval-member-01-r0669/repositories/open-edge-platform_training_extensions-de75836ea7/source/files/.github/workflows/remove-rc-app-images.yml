@@ -1,0 +1,173 @@
+name: Remove Application RC Container Images
+
+# Can be run manually (workflow_dispatch) or invoked automatically as a reusable
+# workflow (workflow_call) right after a stable version is promoted, e.g. from
+# promote-rc-app-release.yml once its RC images have been published as release images.
+#
+# Safety note: promotion retags an RC image digest as the stable version, so
+# GHCR may represent both tags as a single package version. Deleting that
+# version would delete the stable image too, so any matched version that still
+# carries the stable release tag is preserved instead of deleted.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Released version whose RC images should be removed, e.g. 3.0.0"
+        required: true
+        type: string
+      dry_run:
+        description: "Preview deletions without removing image versions"
+        required: false
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      version:
+        description: "Released version whose RC images should be removed, e.g. 3.0.0"
+        required: true
+        type: string
+      dry_run:
+        description: "Preview deletions without removing image versions"
+        required: false
+        type: boolean
+        default: true
+
+permissions: {} # No permissions by default
+
+concurrency:
+  group: ${{ github.repository_owner }}-rc-image-cleanup
+  cancel-in-progress: false
+
+jobs:
+  remove-rc-images:
+    name: Delete GHCR Application RC-tagged images
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    env:
+      # Ensure that a token with package write permissions is used, as the default GITHUB_TOKEN may not have sufficient scopes in some contexts (e.g. forked PRs).
+      # GH_TOKEN: ${{ secrets.WRITE_PACKAGES_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      OWNER: ${{ github.repository_owner }}
+      TARGET_VERSION: ${{ inputs.version }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Harden the runner (audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Delete RC-tagged image versions from GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Application container packages to clean up.
+          packages=(geti-cpu geti-xpu geti-cuda)
+
+          # Validate the requested version is a semver release (X.Y.Z).
+          if ! [[ "${TARGET_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version '${TARGET_VERSION}'. Must be a released semver, e.g. 3.0.0."
+            exit 1
+          fi
+
+          deleted=0
+          candidates=0
+          preserved=0
+          scanned_packages=0
+          owner_type=""
+          api_scope=""
+          scope_kind=""
+
+          owner_type="$(gh api "users/${OWNER}" --jq '.type')"
+
+          if [[ "${owner_type}" == "Organization" ]]; then
+            api_scope="orgs/${OWNER}"
+            scope_kind="organization"
+          else
+            # Non-organization owners should use user package APIs.
+            api_scope="users/${OWNER}"
+            scope_kind="user"
+          fi
+
+          echo "Owner: ${OWNER} (type=${owner_type})"
+          echo "Using ${scope_kind} package API scope: ${api_scope}"
+          echo "Target version: ${TARGET_VERSION}"
+
+          for package in "${packages[@]}"; do
+            scanned_packages=$((scanned_packages + 1))
+            package_url="$(printf '%s' "${package}" | jq -sRr @uri)"
+            echo "Processing package: ${package}"
+
+            # Skip packages that do not exist for this owner.
+            if ! gh api --silent "${api_scope}/packages/container/${package_url}" >/dev/null; then
+              echo "Unable to access package '${package}' for owner '${OWNER}' (missing or insufficient permissions), skipping."
+              continue
+            fi
+
+            # Fetch all versions and normalize to a JSON array of {id, tags}.
+            raw_versions="$(gh api --paginate "${api_scope}/packages/container/${package_url}/versions?per_page=100")"
+            versions_json="$(
+              printf '%s\n' "${raw_versions}" | \
+              jq -sc '
+                map(if type=="array" then .[] else . end)
+                | map({id, tags: (.metadata.container.tags // [])})
+              '
+            )"
+
+            # Select RC-tagged versions for the requested version (e.g. 3.0.0rc1)
+            # only when the released version (e.g. 3.0.0) also exists as a tag in
+            # this package. A version is flagged "keep" instead of "delete" when
+            # its own tags also include the stable release tag: promotion retags
+            # the RC digest as the stable version, so GHCR represents both tags
+            # as a single package version. Deleting that version would delete the
+            # stable image too, so it must be preserved rather than removed.
+            # Each line is "<id>\t<comma-separated tags>\t<delete|keep>".
+            mapfile -t versions < <(
+              echo "${versions_json}" | jq -r --arg version "${TARGET_VERSION}" '
+                ([.[] | .tags[]?] | any(. == $version)) as $has_release
+                | .[]
+                | select($has_release
+                    and any(.tags[]?;
+                        startswith($version + "rc")
+                        and ((ltrimstr($version + "rc")) | test("^[0-9]+$"))))
+                | (any(.tags[]?; . == $version)) as $shares_stable_tag
+                | "\(.id)\t\(.tags | join(","))\t\(if $shares_stable_tag then "keep" else "delete" end)"'
+            )
+
+            if [[ "${#versions[@]}" -eq 0 ]]; then
+              echo "No ${TARGET_VERSION} RC-tagged versions with a matching released version found for ${package}"
+              continue
+            fi
+
+            for version_entry in "${versions[@]}"; do
+              IFS=$'\t' read -r version_id version_tags version_action <<<"${version_entry}"
+              [[ -n "${version_tags}" ]] || version_tags="<untagged>"
+              candidates=$((candidates + 1))
+              if [[ "${version_action}" == "keep" ]]; then
+                echo "Preserving ${package} version id ${version_id} (tags: ${version_tags}): shares its digest with the stable '${TARGET_VERSION}' tag."
+                preserved=$((preserved + 1))
+              elif [[ "${DRY_RUN}" == "true" ]]; then
+                echo "[dry-run] Would delete ${package} version id ${version_id} (tags: ${version_tags})"
+              else
+                echo "Deleting ${package} version id ${version_id} (tags: ${version_tags})"
+                gh api -X DELETE "${api_scope}/packages/container/${package_url}/versions/${version_id}"
+                deleted=$((deleted + 1))
+              fi
+            done
+          done
+
+          {
+            echo "## Application RC Image Cleanup"
+            echo ""
+            echo "- Owner: ${OWNER}"
+            echo "- Owner type: ${owner_type}"
+            echo "- API scope: ${api_scope}"
+            echo "- Target version: ${TARGET_VERSION}"
+            echo "- Dry run: ${DRY_RUN}"
+            echo "- Packages scanned: ${scanned_packages}"
+            echo "- Package versions matched: ${candidates}"
+            echo "- Package versions preserved (shared digest with stable tag): ${preserved}"
+            echo "- Package versions deleted: ${deleted}"
+          } >> "${GITHUB_STEP_SUMMARY}"

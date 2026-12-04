@@ -1,0 +1,123 @@
+# cd.yml
+name: iOS Deployment
+
+on:
+  release:
+    types: [created]
+  # A release uploads the build and submits it for review, with the release's
+  # text as its notes. A manual run builds and signs without uploading, to
+  # check the toolchain and the certificates before a release; `prod` does
+  # what a release does; `submit` submits package.json's version, already
+  # uploaded.
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: fastlane lane
+        type: choice
+        options: [buildtest, prod, submit]
+        default: buildtest
+
+jobs:
+  deploy_ios:
+    # From April 2027 the App Store takes only builds made with Xcode 27 or
+    # later, and macos-latest (macOS 26) has Xcode 26 at most.
+    runs-on: xcode-27
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup PNPM
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          # The build compiles the processor for the browser, to read a package
+          # file on the device: `scripts/build-processor.cjs`.
+          go-version: "1.26.x"
+          cache-dependency-path: processor/go.sum
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Mobile App
+        run: pnpm run build:mobile
+
+      - name: Sync iOS files
+        run: pnpm cap sync ios
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+
+      - name: Select Xcode Version
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Setup SSH Keys and known_hosts for fastlane match
+        run: |
+          SSH_PATH="$HOME/.ssh"
+          mkdir -p "$SSH_PATH"
+          touch "$SSH_PATH/known_hosts"    
+          echo "$SSH_PRIVATE_KEY" > "$SSH_PATH/id_rsa"    
+          chmod 700 "$SSH_PATH"
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+          chmod 600 "$SSH_PATH/known_hosts"
+          chmod 600 "$SSH_PATH/id_rsa"    
+          eval $(ssh-agent)
+          ssh-add "$SSH_PATH/id_rsa"
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Decrypt iOS keys
+        run: sh ./.github/scripts/decrypt_ios_keys.sh
+        env:
+          APP_KEYS_SECRET_PASSPHRASE: ${{ secrets.APP_KEYS_SECRET_PASSPHRASE }}
+
+      - name: Install Pods
+        working-directory: ios/App
+        run: |
+          pod install
+
+      - name: Download bundle dependencies
+        run: |
+          bundle config path vendor/bundle
+          bundle install
+        working-directory: ios/App/fastlane
+
+      - name: Store notes from the release
+        if: (inputs.lane || 'prod') != 'buildtest'
+        run: node scripts/store-notes.cjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          STORE_NOTES_DIR: ${{ runner.temp }}/store-notes
+
+      - name: fastlane
+        working-directory: ios/App
+        run: |
+          export LC_ALL=fr_FR.UTF-8
+          export LANG=fr_FR.UTF-8
+          bundle exec fastlane "$LANE" --verbose
+        env:
+          LANE: ${{ inputs.lane || 'prod' }}
+          STORE_NOTES_DIR: ${{ runner.temp }}/store-notes
+          FASTLANE_VERBOSE: "1"
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          APP_STORE_API_KEY: ${{ secrets.APP_STORE_API_KEY }}
+          FASTLANE_USER: ${{ secrets.FASTLANE_USER }}
+          FASTLANE_APPLE_APPLICATION_SPECIFIC_PASSWORD: ${{ secrets.FASTLANE_APPLE_APPLICATION_SPECIFIC_PASSWORD }}
+          APP_STORE_KEY_ID: ${{ vars.APP_STORE_KEY_ID }}
+          APP_STORE_TEAM_ID: ${{ vars.APP_STORE_TEAM_ID }}
+          APP_STORE_APP_APPLE_ID: ${{ vars.APP_STORE_APP_APPLE_ID }}
+          APP_STORE_APP_IDENTIFIER: ${{ vars.APP_STORE_APP_IDENTIFIER }}
+          APP_STORE_KEY_ISSUER_ID: ${{ vars.APP_STORE_KEY_ISSUER_ID }}

@@ -1,0 +1,257 @@
+name: Image Security Scan
+
+on:
+  # Release publication dispatches this only after images and the draft exist.
+  # Manual dispatch remains available for retrying a failed scan without re-tagging.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag to scan."
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  image-security:
+    runs-on: arc-runner-set
+    env:
+      OCI_REGISTRY: registry.carverauto.dev
+      OCI_USERNAME: ${{ secrets.HARBOR_READ_ROBOT_USERNAME }}
+      OCI_TOKEN: ${{ secrets.HARBOR_READ_ROBOT_SECRET }}
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      # How we scan and upload comes from this workflow's own commit; which images
+      # to scan comes from the tag. A manual rescan of an older tag therefore runs
+      # the current tooling (the tag's tree may predate it), and asks only for the
+      # images that tag published. Release publication dispatches with ref=<tag>,
+      # so there both checkouts are the tag.
+      - name: Checkout workflow tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Install ORAS
+        run: ./scripts/install-oras.sh
+
+      - name: Install Syft
+        run: ./scripts/install-syft.sh
+
+      - name: Install OSV-Scanner
+        run: ./scripts/install-osv-scanner.sh
+
+      - name: Install crane
+        run: ./scripts/install-crane.sh
+
+      - name: Resolve image tag
+        id: release
+        env:
+          INPUT_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG}"
+          if [[ -z "${tag}" && "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          fi
+          if [[ -z "${tag}" ]]; then
+            echo "Unable to determine image tag" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+          path: release-tag
+          persist-credentials: false
+
+      - name: List release images
+        id: images
+        working-directory: release-tag
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          repositories="$(./scripts/list-publishable-oci-repositories.sh)"
+          if [[ -z "${repositories}" ]]; then
+            echo "No publishable images listed at ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          {
+            echo "repositories<<REPOSITORIES_EOF"
+            echo "${repositories}"
+            echo "REPOSITORIES_EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Authenticate Docker for Harbor
+        run: |
+          set -euo pipefail
+          if [[ -z "${OCI_USERNAME:-}" || -z "${OCI_TOKEN:-}" ]]; then
+            echo "Missing Harbor robot credentials." >&2
+            exit 1
+          fi
+          echo "${OCI_TOKEN}" | oras login "${OCI_REGISTRY}" -u "${OCI_USERNAME}" --password-stdin
+          echo "${OCI_TOKEN}" | crane auth login "${OCI_REGISTRY}" -u "${OCI_USERNAME}" --password-stdin
+
+      - name: Wait for release images
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_REPOSITORIES: ${{ steps.images.outputs.repositories }}
+        run: |
+          set -euo pipefail
+          mapfile -t repositories <<<"${RELEASE_REPOSITORIES}"
+          for attempt in $(seq 1 180); do
+            missing=()
+            for repository in "${repositories[@]}"; do
+              image_ref="${repository}:${RELEASE_TAG}"
+              if ! oras manifest fetch "${image_ref}" >/dev/null 2>&1; then
+                missing+=("${image_ref}")
+              fi
+            done
+            if [[ "${#missing[@]}" -eq 0 ]]; then
+              exit 0
+            fi
+            echo "Waiting for ${#missing[@]} release image(s) for ${RELEASE_TAG}; attempt ${attempt}/180"
+            printf '  missing %s\n' "${missing[@]:0:5}"
+            sleep 20
+          done
+          echo "Timed out waiting for release images for ${RELEASE_TAG}" >&2
+          exit 1
+
+      - name: Generate image SBOMs and OSV reports
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_REPOSITORIES: ${{ steps.images.outputs.repositories }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/security/images
+          archive_dir="${RUNNER_TEMP}/image-archives"
+          mkdir -p "${archive_dir}"
+          findings=0
+          scan_failures=()
+          # One image's failure must not hide the others: record it, keep scanning,
+          # and fail once after the loop naming every image and the tool that failed.
+          record_failure() {
+            echo "::error title=Image scan failed::$1: $2 exited $3"
+            scan_failures+=("$1: $2 exited $3")
+          }
+          while IFS= read -r repository; do
+            image_ref="${repository}:${RELEASE_TAG}"
+            image_name="$(basename "${repository}")"
+            echo "Scanning ${image_ref}"
+
+            syft_exit=0
+            syft scan "registry:${image_ref}" \
+              -o "spdx-json=out/security/images/${image_name}.spdx.json" \
+              -o "syft-text=out/security/images/${image_name}.sbom.txt" || syft_exit=$?
+            if [[ "${syft_exit}" -ne 0 ]]; then
+              record_failure "${image_ref}" syft "${syft_exit}"
+            fi
+
+            # Given a registry reference, osv-scanner shells out to `docker pull`, and
+            # ARC runners have no docker daemon. Hand it an image tarball instead.
+            archive="${archive_dir}/${image_name}.tar"
+            pull_exit=0
+            crane pull "${image_ref}" "${archive}" || pull_exit=$?
+            if [[ "${pull_exit}" -ne 0 ]]; then
+              rm -f "${archive}"
+              record_failure "${image_ref}" "crane pull" "${pull_exit}"
+              continue
+            fi
+
+            # osv-scanner exits 1 when it found vulnerabilities and 127/128 when it
+            # could not scan. Only the first is a scan result.
+            image_osv_exit=0
+            osv-scanner scan image --archive "${archive}" \
+              --format json \
+              --output-file "out/security/images/${image_name}.osv.json" || image_osv_exit=$?
+            rm -f "${archive}"
+            case "${image_osv_exit}" in
+              0) ;;
+              1) findings=1 ;;
+              *) record_failure "${image_ref}" osv-scanner "${image_osv_exit}" ;;
+            esac
+          done <<<"${RELEASE_REPOSITORIES}"
+          if [[ "${#scan_failures[@]}" -ne 0 ]]; then
+            printf 'Image scan failed for %s\n' "${scan_failures[@]}" >&2
+            exit 1
+          fi
+          echo "OSV_EXIT=${findings}" >> "${GITHUB_ENV}"
+
+      - name: Bundle image security artifacts
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tar -C out/security/images -czf "out/security/serviceradar-image-security-${RELEASE_TAG}.tar.gz" .
+
+      - name: Wait for release to exist
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          api_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}"
+          releases_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=100"
+          release_exists() {
+            if curl -fsS --connect-timeout 5 --max-time 10 \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              "${api_url}" >/dev/null 2>&1; then
+              return 0
+            fi
+            curl -fsS --connect-timeout 5 --max-time 10 \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              "${releases_url}" 2>/dev/null \
+              | jq -e --arg tag "${RELEASE_TAG}" 'any(.[]; .tag_name == $tag)' >/dev/null
+          }
+          for _ in $(seq 1 360); do
+            if release_exists; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Timed out waiting for release ${RELEASE_TAG} to exist" >&2
+          exit 1
+
+      - name: Upload image security bundle to release
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ./scripts/upload-forgejo-release-asset.sh \
+            "${RELEASE_TAG}" \
+            "out/security/serviceradar-image-security-${RELEASE_TAG}.tar.gz"
+
+      - name: Summarize image security outputs
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          count="$(find out/security/images -name '*.osv.json' | wc -l | tr -d ' ')"
+          {
+            echo "## Image Security Scan"
+            echo
+            echo "Scanned tag: \`${RELEASE_TAG}\`"
+            echo
+            echo "Generated per-image artifacts:"
+            echo "- SPDX JSON SBOM"
+            echo "- Text SBOM"
+            echo "- OSV JSON vulnerability report"
+            echo
+            echo "Images scanned: ${count}"
+            echo
+            if [[ "${OSV_EXIT:-0}" -eq 0 ]]; then
+              echo "OSV findings: none detected"
+            else
+              echo "OSV findings: vulnerabilities detected in one or more images (see JSON artifacts)"
+            fi
+            echo
+            echo "Uploaded release asset:"
+            echo "- \`serviceradar-image-security-${RELEASE_TAG}.tar.gz\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

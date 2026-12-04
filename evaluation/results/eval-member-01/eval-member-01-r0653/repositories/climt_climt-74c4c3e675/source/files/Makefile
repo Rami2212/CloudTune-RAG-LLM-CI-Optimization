@@ -1,0 +1,101 @@
+.PHONY: clean clean-test clean-pyc clean-build docs help experiments experiments-check
+.DEFAULT_GOAL := help
+define BROWSER_PYSCRIPT
+import os, webbrowser, sys
+try:
+	from urllib import pathname2url
+except:
+	from urllib.request import pathname2url
+
+webbrowser.open("file://" + pathname2url(os.path.abspath(sys.argv[1])))
+endef
+export BROWSER_PYSCRIPT
+
+define PRINT_HELP_PYSCRIPT
+import re, sys
+
+for line in sys.stdin:
+	match = re.match(r'^([a-zA-Z_-]+):.*?## (.*)$$', line)
+	if match:
+		target, help = match.groups()
+		print("%-20s %s" % (target, help))
+endef
+export PRINT_HELP_PYSCRIPT
+BROWSER := python -c "$$BROWSER_PYSCRIPT"
+
+help:
+	@python -c "$$PRINT_HELP_PYSCRIPT" < $(MAKEFILE_LIST)
+
+clean: clean-build clean-pyc clean-test clean-libs ## remove all build, test, coverage and Python artifacts
+
+
+clean-build: ## remove build artifacts
+	rm -fr build/
+	rm -fr dist/
+	rm -fr .eggs/
+	find . -name '*.egg-info' -exec rm -fr {} +
+	find . -name '*.egg' -exec rm -f {} +
+
+clean-pyc: ## remove Python file artifacts
+	find . -name '*.pyc' -exec rm -f {} +
+	find . -name '*.pyo' -exec rm -f {} +
+	find . -name '*~' -exec rm -f {} +
+	find . -name '__pycache__' -exec rm -fr {} +
+
+clean-cython: ## remove Cython generated files
+	find fortran/climt_fortran -name '*.so' -exec rm -f {} +
+	find fortran/climt_fortran -name '*.c' -exec rm -f {} +
+
+clean-libs: ## remove compiled libraries in _lib
+	cd fortran/_lib; make clean; make clean_libs; cd ../..
+
+clean-test: ## remove test and coverage artifacts
+	rm -fr .tox/
+	rm -f .coverage
+	rm -fr htmlcov/
+
+lint: ## check style with flake8
+	flake8 climt tests
+
+test: ## run tests quickly with the default Python
+	NUMBA_DISABLE_JIT=1
+	py.test
+	NUMBA_DISABLE_JIT=0
+	
+
+test-all: ## run tests on every Python version with tox
+	tox
+
+coverage: ## check code coverage quickly with the default Python
+	coverage run --source climt -m pytest
+	
+		coverage report -m
+		coverage html
+		$(BROWSER) htmlcov/index.html
+
+docs: ## build the Quarto site, including the quartodoc API reference
+	cd docs && quartodoc build
+	quarto render docs/
+	$(BROWSER) docs/_site/index.html
+
+servedocs: ## preview the Quarto site, re-rendering on change
+	cd docs && quartodoc build
+	quarto preview docs/
+
+release: dist ## build a release (publishing is done by the release workflows)
+
+dist: clean ## builds source and wheel package
+	python -m build
+	ls -l dist
+
+install: clean ## install the package to the active Python's site-packages
+	pip install .
+
+# ONLY='<glob>' narrows both targets to matching artifacts; a full sweep re-runs
+# the 200-day RCE integrations and takes over an hour. e.g.
+#   make experiments ONLY='docs/experiments/*cork-co2-bands/**'
+experiments: ## regenerate stale docs experiment artifacts (hash-gated; ONLY='<glob>' to narrow)
+	conda run --no-capture-output -n climt python scripts/build_experiments.py $(if $(ONLY),--only '$(ONLY)')
+
+experiments-check: ## fail if any experiment artifact is stale (CI bookkeeping)
+	conda run --no-capture-output -n climt python scripts/build_experiments.py --check $(if $(ONLY),--only '$(ONLY)')

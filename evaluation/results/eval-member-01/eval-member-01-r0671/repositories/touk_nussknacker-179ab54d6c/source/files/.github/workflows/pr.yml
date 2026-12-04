@@ -1,0 +1,563 @@
+#this should be the same as workflow name in test-report.yml
+name: CI
+on:
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+    branches-ignore:
+      - snapshots-patch/**
+  push:
+    branches:
+      - master
+      - staging
+      - demo
+      - preview/*
+      - release/*
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+    #TODO: currently release is done manually, we don't want to run this pipeline on released version, to avoid accidental pushes
+    tags-ignore:
+      - '**'
+concurrency:
+  # head_ref - refs/heads/<branch_name>, declared only in pull_request events
+  # ref - refs/heads/<branch_name> (push) or refs/pull/<pr_number>/merge (pull_request)
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+env:
+  #we use this variable in ciRunSbt.sh
+  #NOTE: for publishing we use different settings, we don't use ciRunSbt.sh there
+  CROSS_BUILD: ${{ github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/preview') || startsWith(github.ref, 'refs/heads/release') }}
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      fe_changes_count: ${{ steps.filter.outputs.fe_changes_count }}
+      all_changes_count: ${{ steps.filter.outputs.all_changes_count }}
+      git_source_branch: ${{ steps.variables.outputs.git_source_branch }}
+      docker_image_branch: ${{ steps.variables.outputs.docker_image_branch }}
+      nk_snapshot_version: ${{ steps.variables.outputs.nk_snapshot_version }}
+      scala_version_matrix: ${{ steps.variables.outputs.scala_version_matrix }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # fetch full history, it's required for dorny/paths-filter
+          fetch-depth: 0
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          list-files: 'csv'
+          filters: |
+            fe_changes:
+              - 'designer/client/**'
+              - 'designer/submodules/**'
+              - 'docs/**'
+              - '**.md'
+            all_changes:
+              - '**'
+      - name: Define variables
+        id: variables
+        shell: bash
+        run: |
+          GIT_SOURCE_BRANCH=`([ "${GITHUB_HEAD_REF}" != "" ] && echo "${GITHUB_HEAD_REF}" || echo "${GITHUB_REF}") | sed 's/refs\/heads\///g'`
+          SANITIZED_BRANCH=`echo ${GIT_SOURCE_BRANCH} | sed 's/[^a-zA-Z0-9._-]/\_/g' | awk '{print tolower($0)}'`
+          VERSION_SUFFIX="-$SANITIZED_BRANCH-$(date -I)-$GITHUB_RUN_NUMBER-${GITHUB_SHA::9}"
+          NK_SNAPSHOT_VERSION=`cat version.sbt | sed -e 's/.*:= *"//' -e 's/" *//' | sed "s/-SNAPSHOT/${VERSION_SUFFIX}-SNAPSHOT/"`
+          # git_source_branch stays the real branch (used for the snapshot PR base); docker_image_branch drives the docker '-latest' tag.
+          DOCKER_IMAGE_BRANCH="gh-${GIT_SOURCE_BRANCH}"
+          echo "git_source_branch=$GIT_SOURCE_BRANCH" >> $GITHUB_OUTPUT
+          echo "docker_image_branch=$DOCKER_IMAGE_BRANCH" >> $GITHUB_OUTPUT
+          echo "nk_snapshot_version=$NK_SNAPSHOT_VERSION" >> $GITHUB_OUTPUT
+          if [[ $CROSS_BUILD == 'true' ]]; then
+            echo "scala_version_matrix=[\"2.13\"]" >> $GITHUB_OUTPUT
+          else
+            echo "scala_version_matrix=[\"2.13\"]" >> $GITHUB_OUTPUT
+          fi
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    needs: [ setup ]
+    env:
+      # We can't just use conditional jobs mechanism ('if' directive) because 'cypressTests' job depends on this one
+      shouldPerformBackendBuild: ${{ needs.setup.outputs.fe_changes_count != needs.setup.outputs.all_changes_count || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/demo' || startsWith(github.ref, 'refs/heads/preview') || startsWith(github.ref, 'refs/heads/release') || startsWith(github.head_ref, 'preview') }}
+    steps:
+      - uses: actions/checkout@v6
+        if: ${{ env.shouldPerformBackendBuild == 'true' }}
+      - uses: coursier/setup-action@v1
+        if: ${{ env.shouldPerformBackendBuild == 'true' }}
+        with:
+          jvm: temurin:1.17.0.5
+      - uses: sbt/setup-sbt@v1
+      - name: Cache ivy packages
+        if: ${{ env.shouldPerformBackendBuild == 'true' }}
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.ivy2/cache
+            ~/.cache/coursier
+            ~/.sbt
+          key: sbt-cache-${{ hashFiles('**/*.sbt') }}
+          restore-keys: sbt
+      - name: Build
+        if: ${{ env.shouldPerformBackendBuild == 'true' }}
+        shell: bash
+        run: CROSS_BUILD=true ./ciRunSbt.sh Compile/compile Test/compile
+      - name: Tar artifacts
+        if: ${{ env.shouldPerformBackendBuild == 'true' }}
+        shell: bash
+        run:  find . -wholename "**/target/**/*" -printf '%P\0' | tar --null -C '.' --files-from=- -czf 'target.tgz'
+      - name: Store target
+        if: ${{ env.shouldPerformBackendBuild == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-target
+          path: target.tgz
+
+  build-fe:
+    name: BuildFrontend
+    runs-on: ubuntu-latest
+    needs: [ setup ]
+    env:
+      NUSSKNACKER_VERSION: ${{ needs.setup.outputs.nk_snapshot_version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Cache npm
+        id: cache-npm
+        uses: actions/cache@v5
+        with:
+          path: |
+            **/node_modules
+            ~/.cache/Cypress
+          key: ${{ hashFiles('designer/client/package-lock.json', 'designer/client/.nvmrc', 'designer/submodules/package-lock.json', 'designer/submodules/.nvmrc') }}
+      - name: Get Node.js version
+        id: nvm
+        run: echo "NODE_VERSION=$(cat designer/client/.nvmrc)" >> $GITHUB_OUTPUT
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ steps.nvm.outputs.NODE_VERSION }}
+      - name: Download node modules
+        if: steps.cache-npm.outputs.cache-hit != 'true'
+        run: |
+          npm ci --no-audit --prefix designer/client
+          npm ci --no-audit --prefix designer/submodules
+      - name: Build FE
+        run: (cd designer/client; npm run build)
+      - name: Build FE submodules
+        run: |
+          cd designer
+          cp -r client/.federated-types/nussknackerUi submodules/types/@remote
+          cd submodules
+          npm run build
+      - name: Tar fe artifacts
+        shell: bash
+        run:  tar -czf 'fe-dist.tgz' designer/client/dist designer/submodules/dist
+      - name: Store dist
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-fe-dist
+          path: fe-dist.tgz
+
+  tests:
+    name: BackendTests
+    runs-on: ubuntu-latest
+    needs: [ build, setup ]
+    strategy:
+      matrix:
+        # Due to the different behaviour of Nussknacker's OpenAPI generation on different versions of scala we
+        # have to run these tests always for every scala version. See NuDesignerApiAvailableToExposeYamlSpec
+        scalaVersion: [2.13]
+    env:
+      NUSSKNACKER_SCALA_VERSION: ${{ matrix.scalaVersion }}
+    if: ${{ needs.setup.outputs.fe_changes_count != needs.setup.outputs.all_changes_count || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/demo' || startsWith(github.ref, 'refs/heads/preview') || startsWith(github.ref, 'refs/heads/release') }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/prepare_sbt_test
+      - name: Backend tests
+        shell: bash
+        run: ./ciRunSbt.sh test
+      - name: Upload test report
+        if: success() || failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: BackendTests-results-${{ matrix.scalaVersion }}
+          path: '**/test-reports/*.xml'
+
+  e2eTests:
+    name: BackendE2ETests
+    runs-on: ubuntu-latest
+    needs: [ build, setup ]
+    strategy:
+      matrix:
+        scalaVersion: [2.13]
+    env:
+      NUSSKNACKER_SCALA_VERSION: ${{ matrix.scalaVersion }}
+    if: ${{ needs.setup.outputs.fe_changes_count != needs.setup.outputs.all_changes_count || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/demo' || startsWith(github.ref, 'refs/heads/preview') || startsWith(github.ref, 'refs/heads/release') }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/prepare_sbt_test
+      - name: E2E tests
+        shell: bash
+        run: ./ciRunSbt.sh e2eTests/Slow/test
+      - name: Upload test report
+        if: success() || failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: E2ETests-results-${{ matrix.scalaVersion }}
+          path: '**/test-reports/*.xml'
+
+  integrationTests:
+    name: IntegrationTests
+    needs: [ build, setup ]
+    strategy:
+      matrix:
+        scalaVersion: ${{fromJson(needs.setup.outputs.scala_version_matrix)}}
+    env:
+      NUSSKNACKER_SCALA_VERSION: ${{ matrix.scalaVersion }}
+    if: ${{ needs.setup.outputs.fe_changes_count != needs.setup.outputs.all_changes_count || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/demo' || startsWith(github.ref, 'refs/heads/preview') || startsWith(github.ref, 'refs/heads/release') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/prepare_sbt_test
+      - name: Integration tests
+        shell: bash
+        env:
+          dockerUpLatest: true
+        run: ./ciRunSbt.sh It/test
+      - name: Upload test report
+        if: success() || failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: IntegrationTests-results-${{ matrix.scalaVersion }}
+          path: '**/it-reports/*.xml'
+
+  slowTests:
+    name: SlowTests
+    runs-on: ubuntu-latest
+    needs: [ build, setup ]
+    strategy:
+      matrix:
+        scalaVersion: ${{fromJson(needs.setup.outputs.scala_version_matrix)}}
+    env:
+      NUSSKNACKER_SCALA_VERSION: ${{ matrix.scalaVersion }}
+    if: ${{ needs.setup.outputs.fe_changes_count != needs.setup.outputs.all_changes_count || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/demo' || startsWith(github.ref, 'refs/heads/preview') || startsWith(github.ref, 'refs/heads/release') }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/prepare_sbt_test
+      # We run k8s tests here instead of in integrationTests job because it causes RAM overhead and some other docker tests failing occasionally
+      - uses: AbsaOSS/k3d-action@v2.4.0
+        env:
+          PROJECT_ROOT: ${{ github.workspace }}
+        with:
+          cluster-name: "k3s-default"
+          k3d-version: "v5.8.3"
+          args: >-
+            --config=.k3d/single-cluster.yml
+            --trace
+      - name: Slow tests
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_EVENT_HUBS_SHARED_ACCESS_KEY_NAME: ${{ secrets.AZURE_EVENT_HUBS_SHARED_ACCESS_KEY_NAME }}
+          AZURE_EVENT_HUBS_SHARED_ACCESS_KEY: ${{ secrets.AZURE_EVENT_HUBS_SHARED_ACCESS_KEY }}
+          AZURE_EVENT_HUBS_NAMESPACE: ${{ secrets.AZURE_EVENT_HUBS_NAMESPACE }}
+        shell: bash
+        run: ./ciRunSbt.sh designer/Slow/test liteK8sDeploymentManager/ExternalDepsTests/test schemedKafkaComponentsUtils/ExternalDepsTests/test liteKafkaComponentsTests/ExternalDepsTests/test
+      - name: docker logs
+        if: success() || failure()
+        run: |
+          docker logs k3d-k3s-default-server-0
+          docker logs k3d-k3s-default-agent-0
+          docker logs k3d-k3s-default-serverlb
+      - name: Upload test report
+        if: success() || failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: SlowTests-results-${{ matrix.scalaVersion }}
+          path: '**/test-reports/*.xml'
+
+  frontendTests:
+    name: FrontendTests
+    runs-on: ubuntu-latest
+    needs: [ setup ]
+    env:
+      # We can't just use conditional jobs mechanism ('if' directive) because 'publish' job depends on this one.
+      shouldPerformFrontendTests: ${{ needs.setup.outputs.fe_changes_count > 0 }}
+    steps:
+      - uses: actions/checkout@v6
+        if: ${{ env.shouldPerformFrontendTests == 'true' }}
+      - name: Cache npm
+        id: cache-npm
+        if: ${{ env.shouldPerformFrontendTests == 'true' }}
+        uses: actions/cache@v5
+        with:
+          path: |
+            **/node_modules
+            ~/.cache/Cypress
+          key: ${{ hashFiles('designer/client/package-lock.json', 'designer/client/.nvmrc', 'designer/submodules/package-lock.json', 'designer/submodules/.nvmrc') }}
+      - name: Get Node.js version
+        if: ${{ env.shouldPerformFrontendTests == 'true' }}
+        id: nvm
+        run: echo "NODE_VERSION=$(cat designer/client/.nvmrc)" >> $GITHUB_OUTPUT
+      - name: Use Node.js ${{ matrix.node-version }}
+        if: ${{ env.shouldPerformFrontendTests == 'true' }}
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ steps.nvm.outputs.NODE_VERSION }}
+      - name: Download node modules
+        if: ${{ env.shouldPerformFrontendTests == 'true' && steps.cache-npm.outputs.cache-hit != 'true' }}
+        run: |
+          npm ci --no-audit --prefix designer/client
+          npm ci --no-audit --prefix designer/submodules
+      - name: Test FE
+        if: ${{ env.shouldPerformFrontendTests == 'true' }}
+        run: (cd designer/client; npm run test:unit)
+      - name: Test Report
+        if: ${{ env.shouldPerformFrontendTests == 'true' && (success() || failure()) }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: FrontendTests-results
+          path: designer/client/junit.xml
+
+  cypressTests:
+    name: CypressTests
+    runs-on: self-hosted
+    needs: [ build, build-fe, setup ]
+    env:
+      # We skip docker build for fe-only changes. Would be more clean to split this step into two steps: build image and run tests
+      # e.g. by using ishworkh/docker-image-artifact-upload/download but it caused ~3min overhead for the whole pipeline so we
+      # have this conditional logic in this step. We force building images on our "special" branches because run between merges
+      # could cause that cypress tests will be run at stale image.
+      shouldBuildImage: ${{ needs.setup.outputs.fe_changes_count != needs.setup.outputs.all_changes_count || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/demo' || startsWith(github.ref, 'refs/heads/preview') || startsWith(github.ref, 'refs/heads/release') }}
+      GIT_SOURCE_BRANCH: ${{ needs.setup.outputs.docker_image_branch }}
+      BE_PORT: 7251
+    steps:
+      # On self-hosted runners, docker can have some obsolete containers. Because of that, we clean them all
+      - name: Clean all docker containers
+        shell: bash
+        run: |
+          c=$(docker ps -q)
+          [[ $c ]] && docker kill $c || echo "No container run"
+      - uses: actions/checkout@v6
+      - name: Get Node.js version
+        id: nvm
+        run: echo "NODE_VERSION=$(cat designer/client/.nvmrc)" >> $GITHUB_OUTPUT
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ steps.nvm.outputs.NODE_VERSION }}
+      - uses: coursier/setup-action@v1
+        if: ${{ env.shouldBuildImage == 'true' }}
+        with:
+          jvm: temurin:1.17.0.5
+      - name: Download node modules
+        run: |
+          export npm_config_cache=$(mktemp -d)
+          npm config ls -l | grep cache
+          npm ci --no-audit --prefix designer/client
+          npm ci --no-audit --prefix designer/submodules
+          rm -rf $npm_config_cache
+      - uses: actions/download-artifact@v7
+        if: ${{ env.shouldBuildImage == 'true' }}
+        with:
+          name: build-target
+      - name: Untar artifacts
+        if: ${{ env.shouldBuildImage == 'true' }}
+        shell: bash
+        run:  tar xfz target.tgz
+      - uses: actions/download-artifact@v7
+        with:
+          name: build-fe-dist
+      - name: Untar fe artifacts
+        shell: bash
+        run:  tar xfz fe-dist.tgz
+      - name: set version
+        if: ${{ env.shouldBuildImage == 'true' }}
+        shell: bash
+        run: echo "NUSSKNACKER_VERSION=${{ needs.setup.outputs.nk_snapshot_version }}" >> $GITHUB_ENV
+      - name: Prepare docker
+        if: ${{ env.shouldBuildImage == 'true' }}
+        env:
+          addDevArtifacts: true
+        shell: bash
+        #Doc generation is rather costly, we don't want it in test image creation
+        run: sbt "set Seq(ThisBuild / version := \"$NUSSKNACKER_VERSION\", ThisBuild / packageDoc / publishArtifact := false, Compile / doc / sources := Seq.empty)" dist/Docker/publishLocal
+      - name: FE tests e2e on build docker image
+        if: ${{ env.shouldBuildImage == 'true' }}
+        env:
+          CYPRESS_SNAPSHOT_UPDATE: "true"
+          CYPRESS_BASE_URL: http://localhost:${{ env.BE_PORT }}
+          DOCKER_PULL_OPTION: never
+        shell: bash
+        run: |
+          cd designer/client
+          ! npx wait-on -t 250 tcp:localhost:${{ env.BE_PORT }} 2> /dev/null || (echo "Port: ${BE_PORT} already in use!" && exit 1)
+          npx start-server-and-test backend:docker ${{ env.BE_PORT }} test:e2e
+      - name: Determine docker tag version to use
+        if: ${{ env.shouldBuildImage == 'false' }}
+        shell: bash
+        run: |
+          # Take a look at build.sbt commonDockerSettings to see how this tag is determined. Thanks to fact that we publish all changes pushed to our "special" branches it should work quite correctly.
+          # GitHub CI publishes every branch image with a 'gh-' prefix, so prefix the resolved branch tag with 'gh-' when picking the image to pull.
+          NK_REF_VERSION=`[ "${GITHUB_REF}" != "" ] && echo "${GITHUB_REF}" | sed -e 's/refs\/heads\///g' -e 's/[^a-zA-Z0-9._-]/\_/g' -e 's/$/-latest/' -e 's/^/gh-/' | xargs -I VER sh -c 'docker pull touk/nussknacker:VER > /dev/null && echo VER || echo ""'`
+          NK_BASE_REF_VERSION=`[ "${NK_REF_VERSION}" != "" ] && echo "${NK_REF_VERSION}" || [ "${GITHUB_BASE_REF}" != "" ] && echo "${GITHUB_BASE_REF}" | sed -e 's/refs\/heads\///g' -e 's/[^a-zA-Z0-9._-]/\_/g' -e 's/$/-latest/' -e 's/^/gh-/' | xargs -I VER sh -c 'docker pull touk/nussknacker:VER > /dev/null && echo VER || echo ""'`
+          echo "NUSSKNACKER_VERSION=`[ \"${NK_BASE_REF_VERSION}\" != \"\" ] && echo \"${NK_BASE_REF_VERSION}\" || echo gh-staging-latest`" >> $GITHUB_ENV
+      - name: FE tests e2e on pulled image
+        if: ${{ env.shouldBuildImage == 'false' }}
+        env:
+          CYPRESS_SNAPSHOT_UPDATE: "true"
+        shell: bash
+        run: |
+          cd designer/client
+          ! npx wait-on -t 250 tcp:localhost:${{ env.BE_PORT }} 2> /dev/null || (echo "Port: ${BE_PORT} already in use!" && exit 1)
+          npx start-server-and-test backend:docker ${{ env.BE_PORT }} start-prod 3000 test:e2e
+      - name: Test Report
+        if: success() || failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: CypressTests-results
+          path: designer/client/cypress-test-results/*.xml
+      - name: Store test results
+        # We have to store test results also for success, because pipeline can fail on "Force fail if update PR created" stage
+        # Always needed to debug canceled runs.
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: e2e-test-results
+          path: |
+            docs/autoScreenshotChangeDocs/
+            designer/client/cypress/**/__image_snapshots__/
+            designer/client/cypress/screenshots/
+            designer/client/cypress/videos/
+          if-no-files-found: ignore
+      - name: Create Pull Request
+        id: update_snapshots
+        uses: peter-evans/create-pull-request@v8
+        if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          HASH: ${{ format('#{0}', github.event.number) }}
+          BRANCH: ${{ needs.setup.outputs.git_source_branch }}
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          base: ${{ env.BRANCH }}
+          branch: snapshots-patch/${{ env.BRANCH }}
+          title: Update Cypress snapshots in ${{ env.BRANCH }}
+          commit-message: Updated snapshots
+          body: Updated snapshots in ${{ github.event_name == 'pull_request' && env.HASH || env.BRANCH}}
+          labels: cypress
+      - name: Comment PR - snapshots created
+        if: ${{ always() && github.event_name == 'pull_request' && steps.update_snapshots.outputs.pull-request-operation == 'created' }}
+        uses: thollander/actions-comment-pull-request@v2
+        with:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          message: |
+            :red_circle: Cypress snapshot PR created: #${{ steps.update_snapshots.outputs.pull-request-number }}
+            Merge it into your branch to update snapshots.
+            :warning: Be careful! Snapshot changes are not necessarily the cause of the error. Check the logs.
+          comment_tag: snapshots_pr
+      - name: Comment PR - snapshots updated
+        if: ${{ always() && github.event_name == 'pull_request' && steps.update_snapshots.outputs.pull-request-operation == 'updated' }}
+        uses: thollander/actions-comment-pull-request@v2
+        with:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          message: |
+            :yellow_circle: Cypress snapshot PR updated: #${{ steps.update_snapshots.outputs.pull-request-number }}
+            Snapshots changed again. Merge the PR into your branch to update them.
+            :warning: Be careful! Snapshot changes are not necessarily the cause of the error. Check the logs.
+          comment_tag: snapshots_pr
+      - name: Comment PR - snapshots ok
+        if: ${{ always() && github.event_name == 'pull_request' && !steps.update_snapshots.outputs.pull-request-number }}
+        uses: thollander/actions-comment-pull-request@v2
+        with:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          message: |
+            :green_circle: Cypress snapshots are up to date. No changes needed.
+          comment_tag: snapshots_pr
+      - name: Force fail if update PR created
+        if: ${{ always() && github.event_name == 'pull_request' && steps.update_snapshots.outputs.pull-request-number }}
+        uses: actions/github-script@v8
+        with:
+          script: |
+            core.setFailed('Snapshots updated, check comments!')
+
+  publish-after-tests:
+    name: Publish With Tests
+    needs: ['build', 'build-fe', 'setup', 'tests', 'integrationTests', 'slowTests', 'frontendTests', 'cypressTests']
+    uses: ./.github/workflows/publish.yml
+    if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/release') }}
+    with:
+      nussknacker_version:  ${{ needs.setup.outputs.nk_snapshot_version }}
+      docker_image_branch: ${{ needs.setup.outputs.docker_image_branch }}
+    secrets:
+      sonatype_user: ${{ secrets.SONATYPE_USER }}
+      sonatype_password: ${{ secrets.SONATYPE_PASSWORD }}
+      dockerhub_user: ${{ secrets.DOCKERHUB_USER }}
+      dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  publish-before-tests:
+    name: Publish Without Tests
+    needs: ['build', 'build-fe', 'setup']
+    uses: ./.github/workflows/publish.yml
+    if: ${{ github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/demo' || startsWith(github.ref, 'refs/heads/preview') || startsWith(github.head_ref, 'preview') }}
+    with:
+      nussknacker_version: ${{ needs.setup.outputs.nk_snapshot_version }}
+      docker_image_branch: ${{ needs.setup.outputs.docker_image_branch }}
+    secrets:
+      sonatype_user: ${{ secrets.SONATYPE_USER }}
+      sonatype_password: ${{ secrets.SONATYPE_PASSWORD }}
+      dockerhub_user: ${{ secrets.DOCKERHUB_USER }}
+      dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  trigger-external-build:
+    runs-on: ubuntu-latest
+    needs: [ setup, publish-before-tests ]
+    if: ${{ github.ref == 'refs/heads/staging' }}
+    strategy:
+      matrix:
+        include:
+          - repo: nussknacker-quickstart
+            workflow_id: pr.yml
+            ref: staging
+          - repo: nussknacker-sample-components
+            workflow_id: pr.yml
+            ref: staging
+    steps:
+      # createWorkflowDispatch doesn't return run_id, we need to find id manually
+      # https://github.com/orgs/community/discussions/9752
+      # There are actions that can dispatch workflow and fetch id for us, but they require additional
+      # job in target repository (e.g. codex-/return-dispatch, lasith-kg/dispatch-workflow).
+      - name: Trigger external workflow
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ secrets.ORG_TRIGGER_PAT_TOKEN }}
+          script: |
+            core.info("Creating workflow...");
+            const result = await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: '${{ matrix.repo }}',
+              workflow_id: '${{ matrix.workflow_id }}',
+              ref: '${{ matrix.ref }}',
+              inputs: {"nussknacker_version": "${{ needs.setup.outputs.nk_snapshot_version }}"},
+              return_run_details: true
+            });
+            if (result.status != 200) {
+              core.setFailed(`Failed to trigger external workflow: ${result.status}`);
+              console.error(result.data);
+              return;
+            }
+
+            core.info(`External workflow: ${result.data.html_url}`);
+            core.exportVariable("RUN_ID", result.data.workflow_run_id);
+
+      - name: Wait for external workflow to finish
+        uses: Codex-/await-remote-run@a56c556e6434d2d7ec9438dc656143b39532324e # v1.13.0
+        with:
+          token: ${{ secrets.ORG_TRIGGER_PAT_TOKEN }}
+          owner: ${{ github.repository_owner }}
+          repo: ${{ matrix.repo }}
+          run_id: ${{ env.RUN_ID }}
+          run_timeout_seconds: 600
+          poll_interval_ms: 5000

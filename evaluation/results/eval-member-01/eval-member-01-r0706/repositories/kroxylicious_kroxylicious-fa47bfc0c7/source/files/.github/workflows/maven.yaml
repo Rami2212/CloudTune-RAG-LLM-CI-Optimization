@@ -1,0 +1,296 @@
+#
+#  Licensed to the Apache Software Foundation (ASF) under one or more
+#  contributor license agreements. See the NOTICE file distributed with
+#  this work for additional information regarding copyright ownership.
+#  The ASF licenses this file to You under the Apache License, Version 2.0
+#  (the "License"); you may not use this file except in compliance with
+#  the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+name: "Unit Test All"
+
+on:
+  push:
+    branches: [ main, 'release/**' ]
+  pull_request:
+    types: [ opened, synchronize, reopened ]
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest_all:
+    runs-on: ubuntu-latest
+    needs: compute_pom_version
+    strategy:
+      matrix:
+        java:
+          - distro: 'temurin'
+            version: '21'
+          - distro: 'temurin'
+            version: '25'
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: 'Test for Sonar secret'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          echo "SONAR_TOKEN_SET=$(test ${SONAR_TOKEN} && echo true)" >> "$GITHUB_ENV"
+      - name: 'Test for Slack secret'
+        env:
+          KROXYLICIOUS_SLACK_WEBHOOK: ${{ secrets.KROXYLICIOUS_SLACK_WEBHOOK }}
+        run: |
+          echo "SLACK_WEBHOOK_SET=$(test ${KROXYLICIOUS_SLACK_WEBHOOK} && echo true)" >> "$GITHUB_ENV"
+      - name: 'Check out repository'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
+      - name: Setup Java
+        uses: ./.github/actions/common/setup-java
+        with:
+          javaVersion: ${{ matrix.java.version }}
+          javaDistro: ${{ matrix.java.distro }}
+      - name: Setup Minikube
+        uses: ./.github/actions/common/setup-minikube
+        with:
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+      - name: 'Cache Maven packages'
+        id: cache-maven
+        uses: ./.github/actions/common/cache-maven-packages
+        with:
+          read-only: 'false'
+      - name: 'Warm Maven dependency cache'
+        # Only on a cache miss or restore-key hit; an exact hit already has everything.
+        if: steps.cache-maven.outputs.cache-hit != 'true'
+        # excludeArtifactIds=lifecycle-mapping: org.eclipse.m2e:lifecycle-mapping is an Eclipse m2e IDE
+        # hack that was never published to Maven Central (see eclipse-m2e/m2e-core#1412). go-offline tries
+        # to resolve every referenced plugin and fails on this phantom; command-line Maven never needs it.
+        # Non-default profiles activated (except aarch64, which swaps in aarch64 netty natives in place
+        # of the far more common amd64 ones) so the cache covers deps those profiles pull in that later
+        # jobs in this workflow use (e.g. rewrite-maven-plugin via validate-tree). The module-group
+        # profiles (proxy-core, runtime-plugins, supplementary, kubernetes-management) are omitted: they're
+        # redundant with build-the-world, which is already active by default here.
+        # Uses the default (depth-first) dependency collector: the breadth-first one ("bf") skips POMs of
+        # versions that lose conflict resolution, but Maven core still reads them when resolving plugins
+        # (e.g. docker-maven-plugin), so builds fell back to Maven Central and failed when it was slow.
+        run: >
+          mvn dependency:go-offline dependency:resolve-plugins -DexcludeArtifactIds=lifecycle-mapping -q
+          -P ci
+          -P debug
+          -P dist
+          -P errorprone-fail-on-warnings
+          -P errorprone-jdk-compatible
+          -P qa
+          -P release
+          -P skipContainerImageBuild
+          -P skipped-tests
+          -P systemtest
+          -P test-suites
+          -P validate-tree
+          -P withAdditionalFilters
+          -P with-profiling-libs
+      - name: 'Warm jbang-maven-plugin download-maven-plugin dependency'
+        if: steps.cache-maven.outputs.cache-hit != 'true'
+        # jbang-maven-plugin 0.0.8's RunMojo hardcodes this plugin version to fetch the jbang CLI; recheck/remove when bumping past 0.0.8.
+        run: mvn dependency:get -Dartifact=com.googlecode.maven-download-plugin:download-maven-plugin:1.6.2 -Dpackaging=maven-plugin -q
+      - name: 'Unit test all modules'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          GIT_HASH="$(git rev-parse HEAD)"
+          IMAGE_TAG="dev-git-${GIT_HASH}"
+          KROXYLICIOUS_VERSION="$(mvn help:evaluate -Dexpression=project.version --quiet -DforceStdout)"
+          KROXYLICIOUS_IMAGE="quay.io/kroxylicious/proxy:${IMAGE_TAG}"
+          echo "KROXYLICIOUS_VERSION=${KROXYLICIOUS_VERSION}" >> "$GITHUB_ENV"
+          # KROXYLICIOUS_IMAGE env var is used by the Operator ITs
+          echo "KROXYLICIOUS_IMAGE=${KROXYLICIOUS_IMAGE}" >> "$GITHUB_ENV"
+          # On PRs, skip QA checks (already run in lint.yaml). On push to main, run QA checks.
+          QA_OPTS="${{ github.event_name == 'pull_request' && '--activate-profiles !qa -Derrorprone.skip=true' || '' }}"
+          mvn --batch-mode \
+            --activate-profiles ci \
+            ${QA_OPTS} \
+            -DskipITs \
+            -Djapicmp.skip=${{ needs.compute_pom_version.outputs.reference_release_unpublished }} \
+            install
+      - name: Cache SonarCloud packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref_name == 'main' || env.SONAR_TOKEN_SET == 'true'
+        with:
+          path: ~/.sonar/cache
+          key: ${{ runner.os }}-sonar
+          restore-keys: ${{ runner.os }}-sonar
+      - name: 'Build Kroxylicious maven project on main with Sonar'
+        if: github.event_name == 'push' && github.ref_name == 'main' && env.SONAR_TOKEN_SET == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          source scripts/ci-build-functions.sh
+          run_sonar "${PROXY_PROFILES}" 'Proxy Runtime' 'kroxylicious_kroxylicious' \
+            -Djapicmp.skip=${{ needs.compute_pom_version.outputs.reference_release_unpublished }}
+      - name: Slack Notification on Failure
+        if: failure() && env.SLACK_WEBHOOK_SET == 'true' && github.event_name == 'push'
+        uses: ./.github/actions/common/slack-notification
+        with:
+          slackWebhook: ${{ secrets.KROXYLICIOUS_SLACK_WEBHOOK }}
+          slackTitle: 'Failure Alert: ${{ github.repository }}'
+          slackMessage: 'The maven workflow failed on branch ${{ github.ref_name }}.'
+          serverUrl: ${{ github.server_url }}
+          repository: ${{ github.repository }}
+          runId: ${{ github.run_id }}
+
+  compute_pom_version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      reference_release_unpublished: ${{ steps.japicmp.outputs.reference_release_unpublished }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - name: 'Check out repository'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Setup Java
+        uses: ./.github/actions/common/setup-java
+      - name: 'Cache Maven packages'
+        uses: ./.github/actions/common/cache-maven-packages
+      - name: 'Determine project version'
+        id: version
+        run: echo "version=$(mvn --quiet help:evaluate -Dexpression=project.version -DforceStdout)" >> "$GITHUB_OUTPUT"
+      - name: 'Test for unpublished reference release (japicmp)'
+        id: japicmp
+        run: |
+          REFERENCE_RELEASE=$(mvn --quiet --projects kroxylicious-api help:evaluate \
+            -Dexpression=ApiCompatability.ReferenceVersion -DforceStdout)
+          mvn --quiet dependency:get \
+            -Dartifact=io.kroxylicious:kroxylicious-parent:${REFERENCE_RELEASE}:pom \
+            1>/dev/null \
+            && echo "reference_release_unpublished=false" >> "$GITHUB_OUTPUT" \
+            || echo "reference_release_unpublished=true" >> "$GITHUB_OUTPUT"
+
+  # Architecture selection lives here rather than in the reusable workflow because
+  # only the caller can see the pull request's labels.
+
+  select_architectures:
+    runs-on: ubuntu-latest
+    outputs:
+      arches: ${{ steps.arches.outputs.arches }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: audit
+      - name: 'Check out repository'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: 'Select architectures'
+        id: arches
+        env:
+          ARCH_MATRIX_FILE: .github/workflows/config/arch-matrix.json
+          EVENT_NAME: ${{ github.event_name }}
+          # Via env, not inline interpolation: label text is user-supplied.
+          LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          DEFAULTS=$(jq -c '[to_entries[] | select(.value.enabled and .value.default) | .key]' "${ARCH_MATRIX_FILE}")
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            # Pushes publish the images users consume, so they cover everything.
+            ARCHES=$(jq -c '[to_entries[] | select(.value.enabled) | .key]' "${ARCH_MATRIX_FILE}")
+          elif [[ "${EVENT_NAME}" != "pull_request" ]]; then
+            # Merge queue runs check that the queued changes build together; they
+            # publish nothing, so they stay as cheap as a default pull request.
+            ARCHES="${DEFAULTS}"
+          else
+            # What a label is allowed to ask for: gated architectures are in the
+            # registry so the shape is ready for them, but cannot be built yet.
+            ENABLED_ARCHES=$(jq -r '[to_entries[] | select(.value.enabled) | .key] | join(", ")' "${ARCH_MATRIX_FILE}")
+
+            UNKNOWN=$(jq -r --argjson labels "${LABELS}" '
+              . as $registry
+              | [$labels[] | select(startswith("platform/")) | ltrimstr("platform/")]
+              | [.[] | select(. as $a | $registry | has($a) | not)]
+              | join(", ")
+            ' "${ARCH_MATRIX_FILE}")
+            if [[ -n "${UNKNOWN}" ]]; then
+              echo "::error::Unknown platform label(s): ${UNKNOWN}. Enabled architectures: ${ENABLED_ARCHES}"
+              exit 1
+            fi
+
+            # Rejected here rather than left to prepare, so that one mistake is
+            # reported once, in the job the reader is already looking at.
+            GATED=$(jq -r --argjson labels "${LABELS}" '
+              [ to_entries[]
+                | select(.value.enabled | not)
+                | select(.key as $k | $labels | index("platform/" + $k))
+                | .key ]
+              | join(", ")
+            ' "${ARCH_MATRIX_FILE}")
+            if [[ -n "${GATED}" ]]; then
+              echo "::error::Platform label(s) for architectures that are not yet buildable: ${GATED}. Enabled architectures: ${ENABLED_ARCHES}"
+              exit 1
+            fi
+
+            # Labels combine with each other, but replace the defaults rather than
+            # extending them: platform/s390x alone means s390x alone.
+            REQUESTED=$(jq -c --argjson labels "${LABELS}" '
+              [to_entries[] | select(.key as $k | $labels | index("platform/" + $k)) | .key]
+            ' "${ARCH_MATRIX_FILE}")
+            if [[ "${REQUESTED}" == "[]" ]]; then
+              ARCHES="${DEFAULTS}"
+            else
+              ARCHES="${REQUESTED}"
+            fi
+          fi
+
+          echo "Selected architectures: ${ARCHES}"
+          echo "arches=${ARCHES}" >> "$GITHUB_OUTPUT"
+
+  build_container_images:
+    needs: [ compute_pom_version, select_architectures ]
+    uses: ./.github/workflows/build-kroxylicious-container-images.yaml
+    with:
+      push-images: ${{ github.event_name == 'push' }}
+      arches: ${{ needs.select_architectures.outputs.arches }}
+      additional-tags: ${{ github.event_name == 'push' && needs.compute_pom_version.outputs.version || '' }}
+    secrets:
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+
+  container_images_slack_notification:
+    runs-on: ubuntu-latest
+    needs: build_container_images
+    if: failure() && github.event_name == 'push'
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - name: 'Test for Slack secret'
+        env:
+          KROXYLICIOUS_SLACK_WEBHOOK: ${{ secrets.KROXYLICIOUS_SLACK_WEBHOOK }}
+        run: |
+          echo "SLACK_WEBHOOK_SET=$(test ${KROXYLICIOUS_SLACK_WEBHOOK} && echo true)" >> "$GITHUB_ENV"
+      - name: Slack Notification on Failure
+        if: env.SLACK_WEBHOOK_SET == 'true'
+        uses: ./.github/actions/common/slack-notification
+        with:
+          slackWebhook: ${{ secrets.KROXYLICIOUS_SLACK_WEBHOOK }}
+          slackTitle: 'Failure Alert: ${{ github.repository }}'
+          slackMessage: 'The container image build failed on branch ${{ github.ref_name }}.'
+          serverUrl: ${{ github.server_url }}
+          repository: ${{ github.repository }}
+          runId: ${{ github.run_id }}

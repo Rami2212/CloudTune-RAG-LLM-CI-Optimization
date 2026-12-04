@@ -1,0 +1,244 @@
+# ==============================================================================
+# GitHub Actions Workflow: Ubuntu Unit Testing (x64 & ARM64; 22.04, 24.04 & 26.04)
+# ==============================================================================
+#
+# This workflow performs continuous integration testing for RadarSimPy on
+# Ubuntu 22.04, 24.04, and 26.04, on both x64 and ARM64. It builds and tests the
+# radar simulation library across multiple Python versions to ensure
+# compatibility and reliability.
+#
+# Triggers:
+#   - Push to master branch
+#   - Pull requests targeting master branch
+#
+# Test Matrix:
+#   - Defined once, as JSON, in the `setup` job's "Define test matrix" step.
+#     The `build` job consumes it via job outputs, so adding/removing an entry
+#     only requires editing that one step.
+#   - GPU (CUDA) builds: Python 3.11, 3.12, 3.13, 3.14 on each Ubuntu
+#     version, for both x64 and ARM64. The CPU-only build is no longer
+#     shipped for Linux: the CUDA build runs on the CPU (OpenMP) when no
+#     usable GPU is present, so it is the one tested here. macOS still
+#     covers the CPU-only build configuration.
+#   - Platform: Ubuntu 22.04, Ubuntu 24.04, Ubuntu 26.04 (x64 and ARM64 runners)
+#   - Compilers: GCC-11 (22.04), GCC-13 (24.04), GCC-15 (26.04)
+#   - `arch` is the build architecture (cpu/gpu) passed to build.sh. The CPU
+#     architecture comes from the runner: `ubuntu-XX.04` is x64 and
+#     `ubuntu-XX.04-arm` is ARM64.
+#   - RADARSIMX_CUDA_ARCHITECTURES is pinned to 75 to keep compile time down.
+#   - `cpp-tests` marks the one entry per runner (Python 3.13) that builds and
+#     runs the C++ (Google Test) suite. It depends on the compiler and CPU
+#     architecture but not on the Python version, so building it in every
+#     entry only cost time. The other entries run pytest alone.
+#
+# About the GPU entries:
+#   GitHub-hosted runners have no CUDA device, so no GPU code path runs here.
+#   What every entry covers is the shipped configuration as most users run it:
+#   a CUDA-enabled build that falls back to CPU execution at runtime.
+#   `gpu_available()` reports no device, `sim_radar`/`sim_rcs`/`sim_lidar`
+#   dispatch to the CPU policy, and the C++ GPU-policy tests skip instead of
+#   failing.
+#
+# Key Features:
+#   - uv package caching (keyed on uv.lock) for faster builds
+#   - GCC environment setup for C++ compilation
+#   - CUDA toolkit installation, restored from the Actions cache after the
+#     first run (.github/actions/setup-cuda-linux)
+#   - System information display for debugging
+#   - Build and C++ test log capture on failure
+#   - Timeout protection (90 minutes, sized for the slower CUDA build)
+#   - Fail-fast disabled so every entry reports independently
+#
+# Requirements:
+#   - RADARSIMC SSH key secret for submodule access
+#   - CMake, GCC, and Python dependencies
+#   - CUDA toolkit
+#   - build.sh script
+#
+# ==============================================================================
+
+name: Ubuntu Unit Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  # Single source of truth for the test matrix. The build job reads this
+  # instead of hardcoding Ubuntu versions/Python versions/architectures.
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Define test matrix
+        id: set-matrix
+        run: |
+          cat > matrix.json << 'EOF'
+          [
+            { "runner": "ubuntu-22.04", "c_compiler": "gcc-11", "cxx_compiler": "g++-11", "os_label": "ubuntu22", "python-version": "3.11", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-22.04", "c_compiler": "gcc-11", "cxx_compiler": "g++-11", "os_label": "ubuntu22", "python-version": "3.12", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-22.04", "c_compiler": "gcc-11", "cxx_compiler": "g++-11", "os_label": "ubuntu22", "python-version": "3.13", "arch": "gpu", "cpp-tests": true },
+            { "runner": "ubuntu-22.04", "c_compiler": "gcc-11", "cxx_compiler": "g++-11", "os_label": "ubuntu22", "python-version": "3.14", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-24.04", "c_compiler": "gcc-13", "cxx_compiler": "g++-13", "os_label": "ubuntu24", "python-version": "3.11", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-24.04", "c_compiler": "gcc-13", "cxx_compiler": "g++-13", "os_label": "ubuntu24", "python-version": "3.12", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-24.04", "c_compiler": "gcc-13", "cxx_compiler": "g++-13", "os_label": "ubuntu24", "python-version": "3.13", "arch": "gpu", "cpp-tests": true },
+            { "runner": "ubuntu-24.04", "c_compiler": "gcc-13", "cxx_compiler": "g++-13", "os_label": "ubuntu24", "python-version": "3.14", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-26.04", "c_compiler": "gcc-15", "cxx_compiler": "g++-15", "os_label": "ubuntu26", "python-version": "3.11", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-26.04", "c_compiler": "gcc-15", "cxx_compiler": "g++-15", "os_label": "ubuntu26", "python-version": "3.12", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-26.04", "c_compiler": "gcc-15", "cxx_compiler": "g++-15", "os_label": "ubuntu26", "python-version": "3.13", "arch": "gpu", "cpp-tests": true },
+            { "runner": "ubuntu-26.04", "c_compiler": "gcc-15", "cxx_compiler": "g++-15", "os_label": "ubuntu26", "python-version": "3.14", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-22.04-arm", "c_compiler": "gcc-11", "cxx_compiler": "g++-11", "os_label": "ubuntu22-arm64", "python-version": "3.11", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-22.04-arm", "c_compiler": "gcc-11", "cxx_compiler": "g++-11", "os_label": "ubuntu22-arm64", "python-version": "3.12", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-22.04-arm", "c_compiler": "gcc-11", "cxx_compiler": "g++-11", "os_label": "ubuntu22-arm64", "python-version": "3.13", "arch": "gpu", "cpp-tests": true },
+            { "runner": "ubuntu-22.04-arm", "c_compiler": "gcc-11", "cxx_compiler": "g++-11", "os_label": "ubuntu22-arm64", "python-version": "3.14", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-24.04-arm", "c_compiler": "gcc-13", "cxx_compiler": "g++-13", "os_label": "ubuntu24-arm64", "python-version": "3.11", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-24.04-arm", "c_compiler": "gcc-13", "cxx_compiler": "g++-13", "os_label": "ubuntu24-arm64", "python-version": "3.12", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-24.04-arm", "c_compiler": "gcc-13", "cxx_compiler": "g++-13", "os_label": "ubuntu24-arm64", "python-version": "3.13", "arch": "gpu", "cpp-tests": true },
+            { "runner": "ubuntu-24.04-arm", "c_compiler": "gcc-13", "cxx_compiler": "g++-13", "os_label": "ubuntu24-arm64", "python-version": "3.14", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-26.04-arm", "c_compiler": "gcc-15", "cxx_compiler": "g++-15", "os_label": "ubuntu26-arm64", "python-version": "3.11", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-26.04-arm", "c_compiler": "gcc-15", "cxx_compiler": "g++-15", "os_label": "ubuntu26-arm64", "python-version": "3.12", "arch": "gpu", "cpp-tests": false },
+            { "runner": "ubuntu-26.04-arm", "c_compiler": "gcc-15", "cxx_compiler": "g++-15", "os_label": "ubuntu26-arm64", "python-version": "3.13", "arch": "gpu", "cpp-tests": true },
+            { "runner": "ubuntu-26.04-arm", "c_compiler": "gcc-15", "cxx_compiler": "g++-15", "os_label": "ubuntu26-arm64", "python-version": "3.14", "arch": "gpu", "cpp-tests": false }
+          ]
+          EOF
+          echo "matrix=$(jq -c . matrix.json)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: setup
+    name: ${{ matrix.os_label }} / ${{ matrix.arch }} / Python ${{ matrix.python-version }}
+    # Sized for the GPU entry: nvcc compiles the whole library from scratch,
+    # which does not fit in the 60 minutes the CPU entries need.
+    timeout-minutes: 90
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.setup.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ssh-key: ${{secrets.RADARSIMC}}
+          submodules: recursive
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # Restores the installed toolkit (with the cuRAND headers) from the
+      # Actions cache when it can; see .github/actions/setup-cuda-linux.
+      - name: Setup CUDA Toolkit
+        if: matrix.arch == 'gpu'
+        uses: ./.github/actions/setup-cuda-linux
+        with:
+          cuda: "13.4.3"
+          sub-packages: '["nvcc"]'
+          apt-packages: "libcurand-dev-13-4"
+
+      - name: Verify CUDA installation
+        if: matrix.arch == 'gpu'
+        run: |
+          echo "::group::CUDA Verification"
+          nvcc --version
+          echo "CUDA_PATH: $CUDA_PATH"
+          echo "LD_LIBRARY_PATH: $LD_LIBRARY_PATH"
+          ls -la /usr/local/cuda/bin/ || echo "CUDA bin directory not found"
+          ls -la /usr/local/cuda/lib64/ || echo "CUDA lib64 directory not found"
+          echo "::endgroup::"
+
+      # Creates .venv with the interpreter set up above and puts it first on
+      # PATH, so build.sh/build.bat, pytest and later steps all use it. The uv
+      # cache is keyed on uv.lock, the OS/arch and the Python version.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          activate-environment: true
+          enable-cache: true
+
+      - name: Install dependencies
+        run: |
+          # Runtime, build and test dependencies from uv.lock. The `dev`
+          # group adds the lint and docs tools, which are never used here.
+          uv sync --locked --no-dev --group test
+
+      - name: Setup license file
+        run: |
+          mkdir -p ./radarsimpy
+          echo "$TEST_LICENSE_LINUX" > ./radarsimpy/license_RadarSimPy_Linux.lic
+        env:
+          TEST_LICENSE_LINUX: ${{ secrets.TEST_LICENSE_LINUX }}
+
+      - name: Display system information
+        run: |
+          echo "Python version:"
+          python --version
+          echo "uv version:"
+          uv --version
+          echo "CMake version:"
+          cmake --version
+          echo "GCC version:"
+          ${{ matrix.c_compiler }} --version
+          echo "G++ version:"
+          ${{ matrix.cxx_compiler }} --version
+          echo "Architecture:"
+          uname -m
+
+      # The C++ test binary does not depend on the Python version, so only the
+      # `cpp-tests` entry of each runner builds and runs it (build.sh
+      # --test=on runs pytest too); the others build the module alone and run
+      # pytest in the next step.
+      - name: Build & Test
+        env:
+          CC: ${{ matrix.c_compiler }}
+          CXX: ${{ matrix.cxx_compiler }}
+          PYTHONPATH: ${{ github.workspace }}
+          # Runners have no GPU, so one architecture is enough to compile and
+          # link the CUDA build; the release workflows build the full set.
+          RADARSIMX_CUDA_ARCHITECTURES: "75"
+        run: |
+          sudo chown -R $USER:$USER /home/runner/work/radarsimpy
+          chmod +x build.sh
+          ./build.sh --license=on --arch=${{ matrix.arch }} --test=${{ matrix.cpp-tests && 'on' || 'off' }} --deps=release
+
+      - name: Python tests
+        if: ${{ !matrix.cpp-tests }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          pytest
+
+      - name: Display build logs on failure
+        if: failure()
+        run: |
+          # ctest captures the full C++ test output here. The console copy can be
+          # cut short, so this is the reliable record of a crashed test binary.
+          if [ -f "src/radarsimcpp/build/Testing/Temporary/LastTest.log" ]; then
+            echo "=== C++ Test Log (ctest) ==="
+            tail -n 200 "src/radarsimcpp/build/Testing/Temporary/LastTest.log"
+          fi
+          if [ -f "src/radarsimcpp/build/CMakeFiles/CMakeOutput.log" ]; then
+            echo "=== CMake Output Log ==="
+            tail -n 100 "src/radarsimcpp/build/CMakeFiles/CMakeOutput.log"
+          fi
+          if [ -f "src/radarsimcpp/build/CMakeFiles/CMakeError.log" ]; then
+            echo "=== CMake Error Log ==="
+            tail -n 100 "src/radarsimcpp/build/CMakeFiles/CMakeError.log"
+          fi
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          # arch is part of the name because the CPU and GPU entries share an
+          # Ubuntu version and Python version; upload-artifact rejects duplicates.
+          # os_label keeps the x64 and ARM64 entries apart the same way.
+          name: build-logs-python-${{ matrix.python-version }}-${{ matrix.os_label }}-${{ matrix.arch }}
+          path: build_logs/
+          retention-days: 1
+          if-no-files-found: warn

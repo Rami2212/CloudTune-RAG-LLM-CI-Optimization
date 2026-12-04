@@ -1,0 +1,286 @@
+# Security scan workflow
+#
+# This workflow performs security scanning using multiple tools to identify vulnerabilities,
+# secrets, configuration issues, and code quality problems across the entire codebase.
+# It also scans GitHub Actions workflows for potential security issues.
+#
+# Security Tools:
+# - Zizmor: GitHub Actions workflow security scanner
+# - Bandit: Python security linter
+# - Trivy: Vulnerability and misconfiguration scanner
+# - ZAP: Dynamic application security testing (DAST) tool
+# - Schemathesis: API fuzz testing tool
+
+name: "Security scan"
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - release/**
+  push:
+    branches:
+      - develop
+      - "release/**"
+  schedule:
+    - cron: "0 4 * * *" # Run security checks every day at 4 AM UTC (after daily build)
+  workflow_dispatch:
+
+permissions: {} # No permissions by default
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zizmor-scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # Needed to upload the results to code-scanning dashboard
+    steps:
+      - &harden-runner
+        name: Harden the runner (audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - &checkout
+        name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run Zizmor scan
+        uses: open-edge-platform/geti-ci/actions/zizmor@7472e413816546d70cf1b735225ec6fd2af50418 # zizmor/v0.1.6
+        with:
+          scan-scope: ${{ github.event_name == 'pull_request' && 'changed' || 'all' }}
+          severity-level: "LOW"
+          confidence-level: "LOW"
+          fail-on-findings: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
+
+  bandit-scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # Needed to upload the results to code-scanning dashboard
+    steps:
+      - *harden-runner
+
+      - *checkout
+
+      - name: Run Bandit scan
+        uses: open-edge-platform/geti-ci/actions/bandit@b9abdfc0ecbe989816a7f2cf582af771f9abbb87 # bandit/v0.1.3
+        with:
+          scan-scope: ${{ github.event_name == 'pull_request' && 'changed' || 'all' }}
+          severity-level: "LOW"
+          confidence-level: "LOW"
+          config_file: ".ci/ipas_default.config"
+          fail-on-findings: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
+
+  trivy-scan:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      security-events: write # Needed to upload the results to code-scanning dashboard
+    steps:
+      - *harden-runner
+
+      - *checkout
+
+      - name: Run Trivy scan
+        id: trivy
+        uses: open-edge-platform/geti-ci/actions/trivy@7e686c1248b3939f8ee8e04e2612da727e379d91
+        with:
+          scan_type: "fs"
+          scan-scope: all
+          severity: LOW
+          scanners: "secret,config"
+          format: "sarif"
+          timeout: "15m"
+          ignore_unfixed: "false"
+
+  dast-scan:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 360
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        ai-device: [cpu]
+    steps:
+      - *harden-runner
+
+      - name: Runner cleanup
+        uses: open-edge-platform/geti-ci/actions/cleanup-runner@6f29a1ff715a9770e024317f30db57bdc0e16418 # cleanup-runner/v0.1.0
+        with:
+          type: "initial"
+
+      - name: Pull container image for ${{ matrix.ai-device }}
+        env:
+          DEVICE: ${{ matrix.ai-device }}
+        run: |
+          IMAGE_NAME="ghcr.io/open-edge-platform/geti-${DEVICE}:develop"
+          echo "Pulling image: $IMAGE_NAME"
+          docker pull "$IMAGE_NAME"
+
+      - name: Run the docker image
+        id: run-image
+        env:
+          DEVICE: ${{ matrix.ai-device }}
+        run: |
+          CONTAINER_NAME="geti-${DEVICE}"
+          IMAGE_NAME="ghcr.io/open-edge-platform/geti-${DEVICE}:develop"
+
+          # Start the container in detached mode
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            -p 7860:7860 \
+            "$IMAGE_NAME"
+
+          TEST_URL="https://localhost:7860"
+          # Wait for container to be ready (max 60 seconds)
+          echo "Waiting for container to be ready..."
+          HEALTH_OK=false
+          for i in {1..12}; do
+              if curl -sf --insecure $TEST_URL/health > /dev/null 2>&1; then
+                  echo "✅ Health check passed!"
+                  HEALTH_OK=true
+                  break
+              fi
+              echo "Attempt $i/12 - waiting 5 seconds..."
+              sleep 5
+          done
+
+          if [[ "$HEALTH_OK" != "true" ]]; then
+              echo "❌ Health check failed after 60 seconds"
+              exit 1
+          fi
+
+          echo "CONTAINER_NAME=${CONTAINER_NAME}" >> $GITHUB_ENV
+
+      - name: Run ZAP API Scan
+        uses: zaproxy/action-api-scan@5158fe4d9d8fcc75ea204db81317cce7f9e5453d # v0.10.0
+        with:
+          target: "https://localhost:7860/api/openapi.json"
+          format: "openapi"
+          cmd_options: '-a -z "-config connection.ssl.skipCertVerification=true"'
+          allow_issue_writing: false
+          fail_action: false
+          artifact_name: zapapi
+
+      - name: Run ZAP Full Scan
+        uses: zaproxy/action-full-scan@3c58388149901b9a03b7718852c5ba889646c27c # v0.13.0
+        with:
+          target: "https://localhost:7860"
+          # -m 20: cap spider at 20 min; ascan cap at 60 min
+          cmd_options: '-a -m 20 -z "-config connection.ssl.skipCertVerification=true -config ascan.maxScanDurationInMins=60"'
+          allow_issue_writing: false
+          fail_action: false
+          artifact_name: zapfull
+
+      - name: Run Schemathesis Scan
+        uses: schemathesis/action@b0cacf86f25caaa79ac110cc2077afd70fdd67ff # v3
+        continue-on-error: true
+        with:
+          schema: "https://localhost:7860/api/openapi.json"
+          args: >-
+            --continue-on-failure
+            --tls-verify=false
+            --report-dir schemathesis-report
+            --report junit
+            --report-junit-path schemathesis-report/junit.xml
+            --max-examples 20
+            --workers 2
+            --checks all
+            --exclude-operation-id create_source_api_sources_post
+            --max-response-time 30
+            --request-timeout 20
+            --suppress-health-check all
+            --no-color
+
+      - name: Upload Schemathesis report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: schemathesis-report-${{ matrix.ai-device }}
+          path: schemathesis-report/junit.xml
+
+      - name: Re-check container health after testing
+        if: always()
+        run: |
+          TEST_URL="https://localhost:7860"
+
+          echo "Running post-scan health check..."
+          HEALTH_OK=false
+          for i in {1..12}; do
+            if curl -sf --insecure --max-time 5 "$TEST_URL/health" > /dev/null 2>&1; then
+              echo "✅ Post-scan health check passed on attempt $i/12!"
+              HEALTH_OK=true
+              break
+            fi
+            echo "Attempt $i/12 - service not ready yet"
+            if [[ "$i" != "12" ]]; then
+              sleep 5
+            fi
+          done
+
+          if [[ "$HEALTH_OK" != "true" ]]; then
+            echo "❌ Post-scan health check failed after 12 attempts"
+            echo "=== Container logs ==="
+            docker logs "$CONTAINER_NAME" || true
+            exit 1
+          fi
+
+      - name: Save container logs to file
+        if: always()
+        run: |
+          mkdir -p dast-scan-logs
+          if [ -n "$CONTAINER_NAME" ]; then
+            echo "Saving logs for container $CONTAINER_NAME"
+            docker logs "$CONTAINER_NAME" > dast-scan-logs/container-$CONTAINER_NAME.log 2>&1 || true
+          else
+            echo "CONTAINER_NAME not set" > dast-scan-logs/container-lookup.log
+          fi
+
+      - name: Upload container logs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: container-logs
+          path: dast-scan-logs/
+
+      - name: Stop and Cleanup Container
+        if: always()
+        run: |
+          if [ -n "${CONTAINER_NAME}" ]; then
+            echo "Stopping container ${CONTAINER_NAME}..."
+            docker stop "${CONTAINER_NAME}" || true
+          fi
+
+  trivy-scan-diff:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        ai-device: [cpu, cuda, xpu]
+    steps:
+      - name: Harden the runner (audit all outbound calls)
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - name: Run Trivy scan diff (${{ matrix.ai-device }})
+        uses: open-edge-platform/geti-ci/actions/trivy-scan-diff@f1328ee7c6ad00e90204ff9902491ead4b28c7da # trivy-scan-diff/v0.1.1
+        with:
+          image: "ghcr.io/open-edge-platform/geti-${{ matrix.ai-device }}:develop"
+          # renovate: datasource=docker depName=python
+          base-image: "python:3.15-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928"
+          artifact-name: "trivy-scan-diff-${{ matrix.ai-device }}"
+          ignore_unfixed: true

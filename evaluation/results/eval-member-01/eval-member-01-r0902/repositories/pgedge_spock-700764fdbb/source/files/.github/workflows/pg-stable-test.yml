@@ -1,0 +1,132 @@
+name: Regression and TAP against configured PostgreSQL ref
+run-name: Check spock against the PostgreSQL ref from postgres-build.conf
+
+# Builds PostgreSQL from the ref selected per major in
+# tests/postgres-build.conf (tag, tip of REL_${PGVER}_STABLE, or an explicit
+# pin) with stock configure flags, applies spock's version-specific patches
+# and builds spock per the README, and runs the regression and TAP suites.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Cancel in-flight runs on the same ref when a new commit lands.
+concurrency:
+  group: pg-stable-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        pgver: [15, 16, 17, 18, 19]
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      PG_PREFIX: ${{ github.workspace }}/pg-install
+      PG_SRCDIR: ${{ github.workspace }}/postgres
+
+    steps:
+      - name: Checkout spock
+        uses: actions/checkout@v4
+        with:
+          path: spock
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex \
+            libreadline-dev zlib1g-dev \
+            libipc-run-perl libtest-simple-perl
+
+      - name: Resolve and fetch PostgreSQL source
+        run: |
+          PG_REF=$(spock/tests/resolve-pg-ref.sh "${{ matrix.pgver }}")
+          echo "PG ${{ matrix.pgver }} resolved to $PG_REF"
+          # fetch + checkout (not clone --branch) so an explicit commit-SHA
+          # pin works as well as a branch or tag name.
+          git init "$PG_SRCDIR"
+          git -C "$PG_SRCDIR" remote add origin \
+            https://github.com/postgres/postgres.git
+          git -C "$PG_SRCDIR" fetch --depth 1 origin "$PG_REF"
+          git -C "$PG_SRCDIR" checkout --detach FETCH_HEAD
+          echo "Checked out $(git -C "$PG_SRCDIR" rev-parse --short HEAD) ($PG_REF)"
+
+      # README step 2: apply spock patches in numerical order.  Glob
+      # expansion gives us "pgN-000-...", "pgN-015-...", etc., in order.
+      - name: Apply spock patches
+        run: |
+          PATCH_DIR="${GITHUB_WORKSPACE}/spock/patches/${{ matrix.pgver }}"
+          if [ -d "$PATCH_DIR" ] && [ -n "$(ls -A "$PATCH_DIR" 2>/dev/null)" ]; then
+            cd "$PG_SRCDIR"
+            for p in "$PATCH_DIR"/*; do
+              echo "Applying $(basename "$p")"
+              patch -p1 < "$p"
+            done
+          else
+            echo "No spock patches for PG ${{ matrix.pgver }}; using vanilla source"
+          fi
+
+      # README step 3: configure / make / make install the Postgres server.
+      # Stock flags; --enable-tap-tests is the one CI-only addition we need
+      # so the spock TAP suite can run.
+      # The dblink contrib extension is needed by some spock TAP tests.
+      - name: Configure, build, install PostgreSQL
+        run: |
+          cd "$PG_SRCDIR"
+          ./configure --prefix="$PG_PREFIX" --enable-tap-tests
+          make -j"$(nproc)" -s
+          make install -s
+          make -j"$(nproc)" -s -C contrib/dblink
+          make install -s -C contrib/dblink
+
+      # README step 4: pg_config on PATH.
+      # README step 6: make && make install spock.
+      - name: Build and install spock
+        run: |
+          export PATH="$PG_PREFIX/bin:$PATH"
+          cd "${GITHUB_WORKSPACE}/spock"
+          make -j"$(nproc)"
+          make install
+
+      - name: Run regression suite
+        run: |
+          export PATH="$PG_PREFIX/bin:$PATH"
+          cd "${GITHUB_WORKSPACE}/spock"
+          make regresscheck
+
+      - name: Upload regression artifacts on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: regress-stable-tip-${{ matrix.pgver }}
+          path: |
+            spock/tests/regress/regression_output/**
+            spock/tests/regress/regression.diffs
+            spock/tests/regress/regression.out
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Run TAP suite
+        run: |
+          export PATH="$PG_PREFIX/bin:$PATH"
+          export PG_CONFIG="$PG_PREFIX/bin/pg_config"
+          cd "${GITHUB_WORKSPACE}/spock/tests/tap"
+          ./run_tests.sh
+
+      - name: Upload TAP artifacts on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-stable-test-${{ matrix.pgver }}
+          path: |
+            spock/tests/tap/logs/**
+            spock/tests/logs/**
+          if-no-files-found: ignore
+          retention-days: 7
