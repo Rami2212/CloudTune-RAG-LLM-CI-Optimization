@@ -1,0 +1,392 @@
+name: 🌊 Ocean Core Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  detect-changes:
+    uses: ./.github/workflows/detect-changes-matrix.yml
+  test:
+    name: 🌊 Ocean Core Unit Tests
+    needs: detect-changes
+    runs-on: ubuntu-latest
+    if: ${{ needs.detect-changes.outputs.core == 'true' || needs.detect-changes.outputs.core_ci_files_changed == 'true' }}
+    outputs:
+      integrations: ${{ steps.list-integrations.outputs.integrations }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v7
+
+      - name: Install poetry
+        run: pipx install 'poetry>=2.0.0,<3.0.0'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'poetry'
+
+      - name: Install dependencies
+        run: |
+          make install
+
+      - name: Unit Test Core
+        env:
+          PYTEST_ADDOPTS: --cov --cov-report= --cov-append --junitxml=junit/unit-test-results-ocean/core.xml
+        run: |
+          make test
+
+      - name: List integrations with tests
+        id: list-integrations
+        run: |
+          INTEGRATIONS=$(
+            for dir in integrations/*; do
+              name=$(basename "$dir")
+              if [ "$name" != "_infra" ]; then
+                echo "$name"
+              fi
+            done | jq -R -s -c 'split("\n") | map(select(length > 0))'
+          )
+          echo "integrations=$INTEGRATIONS" >> $GITHUB_OUTPUT
+
+      - name: Upload core coverage
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-core
+          path: .coverage
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+      - name: Publish Test Report
+        uses: mikepenz/action-junit-report@v5
+        if: ${{ always() }}
+        with:
+          report_paths: '**/junit/**-test-results-**/*.xml'
+          include_passed: true
+          require_tests: true
+          fail_on_failure: true
+
+  smoke-tests:
+    name: 🌊 Ocean Core Smoke Tests
+    needs: detect-changes
+    runs-on: ubuntu-latest
+    if: |
+      (needs.detect-changes.outputs.core == 'true' || needs.detect-changes.outputs.core_ci_files_changed == 'true')
+      && (github.event_name != 'pull_request' || github.repository == github.event.pull_request.head.repo.full_name)
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v7
+
+      - name: Install poetry
+        run: pipx install 'poetry>=2.0.0,<3.0.0'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'poetry'
+
+      - name: Install dependencies
+        run: make install
+
+      - name: Build core
+        run: make build
+
+      - name: Build fake-integration image
+        uses: ./.github/workflows/actions/build-docker-image
+        with:
+          dockerfile: integrations/_infra/Dockerfile
+          platforms: linux/amd64
+          tags: port-ocean-fake-integration:smoke-test-local
+          build-args: |
+            BUILD_CONTEXT=integrations/fake-integration
+          skip-push: 'true'
+          load-created-image: 'true'
+          skip-login: 'true'
+
+      - name: Run smoke tests
+        env:
+          PORT_CLIENT_ID: ${{ secrets.SMOKE_TESTS_PORT_CLIENT_ID }}
+          PORT_CLIENT_SECRET: ${{ secrets.SMOKE_TESTS_PORT_CLIENT_SECRET }}
+          PORT_BASE_URL: ${{ secrets.SMOKE_TESTS_PORT_BASE_URL }}
+          SMOKE_TEST_SUFFIX: ${{ github.run_id }}-single
+          SMOKE_TEST_IMAGE: port-ocean-fake-integration:smoke-test-local
+          SMOKE_JUNIT_DIR: junit/smoke-test-results-ocean
+          OCEAN__CACHING_STORAGE_MODE: memory
+        run: make smoke/run-all
+
+      - name: Cleanup smoke tests
+        if: always()
+        env:
+          PORT_CLIENT_ID: ${{ secrets.SMOKE_TESTS_PORT_CLIENT_ID }}
+          PORT_CLIENT_SECRET: ${{ secrets.SMOKE_TESTS_PORT_CLIENT_SECRET }}
+          PORT_BASE_URL: ${{ secrets.SMOKE_TESTS_PORT_BASE_URL }}
+          SMOKE_TEST_SUFFIX: ${{ github.run_id }}-single
+        run: make smoke/clean-all
+
+      - name: Publish Smoke Test Report
+        uses: mikepenz/action-junit-report@v5
+        if: ${{ always() }}
+        with:
+          report_paths: '**/junit/smoke-test-results-**/*.xml'
+          include_passed: true
+          require_tests: false
+          fail_on_failure: true
+
+  test-integrations:
+    name: ${{ format('🌊 Test integrations shard {0}/10', matrix.shard) }}
+    needs: test
+    runs-on: ubuntu-latest
+    if: ${{ needs.test.outputs.integrations != '[]' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v7
+
+      - name: Install poetry
+        run: pipx install 'poetry>=2.0.0,<3.0.0'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'poetry'
+
+      - name: Test integrations with local core
+        env:
+          INTEGRATIONS: ${{ needs.test.outputs.integrations }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mapfile -t folders < <(
+            echo "$INTEGRATIONS" | jq -r --argjson shard "$SHARD" '
+              . as $all |
+              ($all | length) as $len |
+              10 as $count |
+              # Balanced partition: each shard gets floor(n/k) or ceil(n/k),
+              # so trailing shards are not left empty when n % k != 0.
+              ((($shard * $len) / $count) | floor) as $start |
+              (((($shard + 1) * $len) / $count) | floor) as $end |
+              $all[$start:$end][]
+            '
+          )
+
+          if [ ${#folders[@]} -eq 0 ]; then
+            echo "No integrations assigned to shard ${SHARD}"
+            exit 0
+          fi
+
+          echo "Shard ${SHARD} integrations: ${folders[*]}"
+          exit_code=0
+
+          for folder in "${folders[@]}"; do
+            echo "Installing local core for ${folder}"
+            if ! (cd "integrations/${folder}" && make install/local-core); then
+              exit_code=1
+              continue
+            fi
+
+            echo "Testing ${folder} with local core"
+            if ! (
+              cd "integrations/${folder}" &&
+              PYTEST_ADDOPTS="--cov --cov-report= --cov-append --junitxml=junit/test-results-core-change/${folder}.xml" make test
+            ); then
+              exit_code=1
+            fi
+          done
+
+          exit $exit_code
+
+      - name: Upload shard coverage
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-shard-${{ matrix.shard }}
+          path: integrations/**/.coverage
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+      - name: Publish Test Report
+        uses: mikepenz/action-junit-report@v5
+        if: ${{ always() }}
+        with:
+          report_paths: 'integrations/**/junit/test-results-core-change/*.xml'
+          include_passed: true
+          require_tests: true
+          fail_on_failure: true
+
+  finalize:
+    name: 🌊 Ocean Core Tests — Finalize
+    needs: [test, test-integrations]
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && needs.test.result == 'success' && (needs.test-integrations.result == 'success' || needs.test-integrations.result == 'skipped') }}
+    env:
+      SAME_REPO: ${{ github.event_name != 'pull_request' || github.repository == github.event.pull_request.head.repo.full_name }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v7
+
+      - name: Install poetry
+        run: pipx install 'poetry>=2.0.0,<3.0.0'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'poetry'
+
+      - name: Install dependencies
+        run: make install
+
+      - name: Download coverage artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+          path: coverage-artifacts
+
+      - name: Produce coverage report
+        run: |
+          mkdir -p coverage-merge
+          i=0
+          find coverage-artifacts -type f \( -name '.coverage' -o -name '.coverage.*' \) | while read -r file; do
+            i=$((i + 1))
+            cp "$file" "coverage-merge/.coverage.$i"
+          done
+          make coverage
+
+      - name: Upload coverage report
+        id: upload-coverage
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: htmlcov
+
+      - name: Get PR_NUMBER
+        id: pr-number
+        run: |
+          if [ ! -z ${{ inputs.PR_NUMBER }} ]; then
+            echo "PR_NUMBER=${{ inputs.PR_NUMBER }}" >> $GITHUB_OUTPUT
+          elif [ ! -z ${{ github.event.pull_request.number }} ]; then
+            echo "PR_NUMBER=${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
+          else
+            echo "PR_NUMBER=0" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Set repo code coverage percentage by the percentage of statements covered in the tests
+        id: set-stmts-coverage
+        run: |
+          stmts=$(jq '.totals.percent_covered | . * 100 | round | . / 100' coverage.json)
+          echo "STMTS_COVERAGE=$stmts" >> $GITHUB_OUTPUT
+
+      - name: Report code coverage summary
+        if: ${{ steps.pr-number.outputs.PR_NUMBER != 0 }}
+        uses: actions/github-script@v9
+        env:
+          CODE_COVERAGE_ARTIFACT_URL: ${{ steps.upload-coverage.outputs.artifact-url }}
+          PR_NUMBER: ${{ steps.pr-number.outputs.PR_NUMBER }}
+          SAME_REPO: ${{ env.SAME_REPO }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const output = `#### Code Coverage Artifact 📈: ${{ env.CODE_COVERAGE_ARTIFACT_URL }}
+            #### Code Coverage Total Percentage: \`${{ steps.set-stmts-coverage.outputs.STMTS_COVERAGE }}%\``;
+
+            if (process.env.SAME_REPO === 'true') {
+              await github.rest.issues.createComment({
+                issue_number: ${{ env.PR_NUMBER }},
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: output
+              });
+            } else {
+              core.info(output);
+            }
+
+      - name: Get current repo coverage percentage from Port
+        if: ${{ env.SAME_REPO == 'true' }}
+        continue-on-error: true
+        uses: port-labs/port-github-action@v1
+        id: get-current-coverage
+        with:
+          clientId: ${{ secrets.PORT_MAIN_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_MAIN_CLIENT_SECRET }}
+          baseUrl: https://api.getport.io
+          operation: GET
+          identifier: ocean
+          blueprint: repository
+
+      - name: Set current code coverage
+        id: set-current-coverage
+        env:
+          PORT_ENTITY: ${{ steps.get-current-coverage.outputs.entity }}
+          PORT_OUTCOME: ${{ steps.get-current-coverage.outcome }}
+        run: |
+          FALLBACK=90
+          COVERAGE=""
+          if [ "${{ env.SAME_REPO }}" = "true" ] && [ "$PORT_OUTCOME" = "success" ] && [ -n "$PORT_ENTITY" ]; then
+            COVERAGE=$(echo "$PORT_ENTITY" | jq -r '.properties.coverage_percent // empty')
+          fi
+          if [ -z "$COVERAGE" ] || [ "$COVERAGE" = "null" ]; then
+            echo "Port coverage unavailable; using fallback baseline ${FALLBACK}%"
+            COVERAGE=$FALLBACK
+          fi
+          echo "CURRENT_COVERAGE=$COVERAGE" >> $GITHUB_OUTPUT
+
+      - name: Report on coverage regression
+        if: ${{ (fromJson(steps.set-stmts-coverage.outputs.STMTS_COVERAGE) < fromJson(steps.set-current-coverage.outputs.CURRENT_COVERAGE)) && (steps.pr-number.outputs.PR_NUMBER != 0) }}
+        uses: actions/github-script@v9
+        env:
+          PR_NUMBER: ${{ steps.pr-number.outputs.PR_NUMBER }}
+          CURRENT_COVERAGE: ${{ steps.set-current-coverage.outputs.CURRENT_COVERAGE }}
+          NEW_COVERAGE: ${{ steps.set-stmts-coverage.outputs.STMTS_COVERAGE }}
+          SAME_REPO: ${{ env.SAME_REPO }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const output = `🚨 The new code coverage percentage is lower than the current one. Current coverage: \`${{ env.CURRENT_COVERAGE }}\`\n While the new one is: \`${{ env.NEW_COVERAGE }}\``;
+
+            if (process.env.SAME_REPO === 'true') {
+              await github.rest.issues.createComment({
+                issue_number: ${{ env.PR_NUMBER }},
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: output
+              });
+            } else {
+              core.info(output);
+            }
+
+      - name: Calculate minimum required coverage with tolerance
+        env:
+          THRESHOLD_DELTA: ${{ vars.COVERAGE_THRESHOLD_DELTA }}
+        run: |
+          STMT_COVERAGE=${{ steps.set-stmts-coverage.outputs.STMTS_COVERAGE }}
+          THRESHOLD_DELTA=${THRESHOLD_DELTA:-0}
+          MIN_REQUIRED=$(echo "$STMT_COVERAGE + $THRESHOLD_DELTA" | bc)
+          echo "MIN_REQUIRED_COVERAGE=$MIN_REQUIRED" >> $GITHUB_ENV
+
+      - name: Fail PR if current code coverage percentage is higher than the new one
+        if: ${{ (fromJson(env.MIN_REQUIRED_COVERAGE) < fromJson(steps.set-current-coverage.outputs.CURRENT_COVERAGE)) && (vars.CODE_COVERAGE_ENFORCEMENT == 'true' || env.SAME_REPO != 'true') }}
+        run: exit 1
+
+      - name: Update service code coverage percentage in Port
+        if: ${{ (github.event_name == 'push') }}
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_MAIN_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_MAIN_CLIENT_SECRET }}
+          baseUrl: https://api.getport.io
+          operation: UPSERT
+          identifier: ocean
+          blueprint: repository
+          properties: |-
+            {
+              "coverage_percent": "${{ steps.set-stmts-coverage.outputs.STMTS_COVERAGE }}"
+            }

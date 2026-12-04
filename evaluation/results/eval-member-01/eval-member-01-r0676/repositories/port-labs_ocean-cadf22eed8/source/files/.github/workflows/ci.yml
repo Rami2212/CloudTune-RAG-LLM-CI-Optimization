@@ -1,0 +1,346 @@
+name: Build integration images
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+  pull-requests: write
+
+env:
+  # Maximum allowed image size increase (percentage)
+  SIZE_INCREASE_THRESHOLD: ${{ vars.SIZE_INCREASE_THRESHOLD || '7' }}
+
+jobs:
+  detect-changes:
+    uses: ./.github/workflows/detect-changes-matrix.yml
+
+  prepare-matrix:
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      needs.detect-changes.outputs.integrations != '[]' ||
+      needs.detect-changes.outputs.infra == 'true' ||
+      needs.detect-changes.outputs.core == 'true' ||
+      needs.detect-changes.outputs.core_ci_files_changed == 'true'
+    outputs:
+      matrix: ${{ steps.prepare-matrix.outputs.INTEGRATIONS_MATRIX }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+      - name: Prepare matrix
+        id: prepare-matrix
+        run: |
+          source scripts/ci/integration_spec.sh
+          integrations_to_build=()
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || \
+             [ "${{ needs.detect-changes.outputs.infra }}" = "true" ] || \
+             [ "${{ needs.detect-changes.outputs.core }}" = "true" ] || \
+             [ "${{ needs.detect-changes.outputs.core_ci_files_changed }}" = "true" ]; then
+            integration_names=$(find integrations -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          else
+            integration_names='${{ needs.detect-changes.outputs.integrations }}'
+          fi
+
+          echo "Integration candidates: ${integration_names}"
+
+          for integration_name in $(echo "$integration_names" | jq -r '.[]'); do
+            port_dir="integrations/${integration_name}/.port"
+            if ! file=$(resolve_spec_file "$port_dir"); then
+              echo "Skipping ${integration_name}: no spec.json, spec.yaml, or spec.yml found"
+              continue
+            fi
+
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              folder=$(dirname "$file")
+              type=$(grep -E '^name = ".*"' "$folder/../pyproject.toml" | cut -d'"' -f2)
+              version=$(grep -E '^version = ".*"' "$folder/../pyproject.toml" | cut -d'"' -f2)
+
+              rc=0
+              docker manifest inspect ghcr.io/port-labs/port-ocean-$type:$version > /dev/null 2>&1 || rc=$?
+
+              if [ $rc -eq 0 ]; then
+                echo "Image already exists: port-ocean-$type:$version"
+                continue
+              fi
+            fi
+
+            integrations_to_build+=($file)
+          done
+
+          if [ ${#integrations_to_build[@]} -eq 0 ]; then
+            matrix_json='[]'
+          else
+            matrix_json=$(printf '%s\n' "${integrations_to_build[@]}" | jq -R -s -c 'split("\n")[:-1]')
+          fi
+
+          echo "$matrix_json"
+          echo "INTEGRATIONS_MATRIX=$matrix_json" >> $GITHUB_OUTPUT
+
+  build-integration:
+    runs-on: ubuntu-latest
+    if: >-
+      needs.prepare-matrix.result == 'success' &&
+      needs.prepare-matrix.outputs.matrix != '[]'
+    outputs:
+      is_dev_version: ${{ steps.prepare_tags.outputs.is_dev_version }}
+    permissions:
+      contents: read
+      pull-requests: write
+    needs: [detect-changes, prepare-matrix]
+    strategy:
+      max-parallel: 10
+      matrix:
+        integration: ${{fromJson(needs.prepare-matrix.outputs.matrix)}}
+        platform:
+          - linux/amd64
+          - linux/arm64
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Prepare Docker images tags
+        id: prepare_tags
+        run: |
+          current_integration_spec=${{ matrix.integration }}
+
+          folder=$(dirname "$current_integration_spec")
+          context_dir=$(dirname "$folder")
+          echo "context_dir=$context_dir" >> $GITHUB_OUTPUT
+
+          version=$(grep -E '^version = ".*"' "$folder/../pyproject.toml" | cut -d'"' -f2)
+          type=$(grep -E '^name = ".*"' "$folder/../pyproject.toml" | cut -d'"' -f2)
+          echo "version=$version" >> $GITHUB_OUTPUT
+
+          dockerfile_path=integrations/_infra/Dockerfile
+          if test -e $folder/../Dockerfile; then
+            echo "Choosing a custom Dockerfile for ${{ matrix.integration }}"
+            dockerfile_path=$folder/../Dockerfile
+          fi
+          echo "dockerfile_path=$dockerfile_path" >> $GITHUB_OUTPUT
+
+          # Check if the 'version' variable contains any character other than digits and "."
+          if [[ ! "$version" =~ ^[0-9.]+$ && ! "$version" =~ ^[0-9.]+-beta[0-9]*$ ]]; then
+            # If 'version' contains non-numeric and non-dot characters (excluding beta), skip building 'latest' tag
+            tags="ghcr.io/port-labs/port-ocean-$type:$version"
+            echo "tags=$tags" >> $GITHUB_OUTPUT
+            echo "is_dev_version=true" >> $GITHUB_OUTPUT
+            echo "Version contains non-numeric characters (excluding beta). Building without 'latest' tag."
+          else
+            # If 'version' contains only digits and dots or is a beta version, build with both 'latest' and version tags
+            tags="ghcr.io/port-labs/port-ocean-$type:$version,ghcr.io/port-labs/port-ocean-$type:latest"
+            echo "tags=$tags" >> $GITHUB_OUTPUT
+            echo "is_dev_version=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build Docker Image
+        id: build
+        uses: ./.github/workflows/actions/build-docker-image
+        with:
+          dockerfile: ${{ steps.prepare_tags.outputs.dockerfile_path }}
+          platforms: ${{ matrix.platform }}
+          tags: ${{ steps.prepare_tags.outputs.tags }}
+          build-args: |
+            BUILD_CONTEXT=${{ steps.prepare_tags.outputs.context_dir }}
+            INTEGRATION_VERSION=${{ steps.prepare_tags.outputs.version }}
+          docker-user: ${{ secrets.DOCKER_MACHINE_USER }}
+          docker-password: ${{ secrets.PORT_MACHINE_USER_GITHUB_TOKEN }}
+          skip-push: 'true'
+          load-created-image: 'true'
+          skip-login: ${{ github.event_name == 'pull_request' }}
+
+      - name: Extract image info
+        id: image_info
+        run: |
+          SINGLE_TAG=$(echo "${{ steps.prepare_tags.outputs.tags }}" | awk -F ',' '{print $1}')
+          IMAGE_NAME=$(echo "${SINGLE_TAG}" | sed 's/.*\///' | cut -d':' -f1)
+          echo "image_tag=${SINGLE_TAG}" >> $GITHUB_OUTPUT
+          echo "image_name=${IMAGE_NAME}" >> $GITHUB_OUTPUT
+
+      - name: Download Wiz CLI
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/wizcli" https://downloads.wiz.io/v1/wizcli/latest/wizcli-linux-amd64
+          chmod +x "${RUNNER_TEMP}/wizcli"
+
+      - name: Run wiz-cli docker image scan
+        continue-on-error: true
+        env:
+          WIZ_CLIENT_ID: ${{ secrets.WIZ_CLIENT_ID }}
+          WIZ_CLIENT_SECRET: ${{ secrets.WIZ_CLIENT_SECRET }}
+          IMAGE_URI: ${{ steps.image_info.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${WIZ_CLIENT_ID}" || -z "${WIZ_CLIENT_SECRET}" ]]; then
+            echo "::error::WIZ_CLIENT_ID and WIZ_CLIENT_SECRET must be set (org or repo secrets)."
+            exit 1
+          fi
+          policies=("Default vulnerabilities policy" "Default secrets policy" "Default malware policy" "Default sensitive data policy")
+          IFS=,
+          POLICIES="${policies[*]}"
+          unset IFS
+          "${RUNNER_TEMP}/wizcli" scan container-image "$IMAGE_URI" --policies "$POLICIES"
+
+      - name: Tag image in Wiz graph
+        continue-on-error: true
+        env:
+          WIZ_CLIENT_ID: ${{ secrets.WIZ_CLIENT_ID }}
+          WIZ_CLIENT_SECRET: ${{ secrets.WIZ_CLIENT_SECRET }}
+          IMAGE_URI: ${{ steps.image_info.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          digest=$(docker inspect --format='{{.Id}}' "$IMAGE_URI" 2>/dev/null || true)
+          if [[ -z "$digest" ]]; then
+            echo "No image digest available, skipping wizcli tag"
+            exit 0
+          fi
+          "${RUNNER_TEMP}/wizcli" tag "$digest"
+
+      - name: Calculate max allowed size
+        id: calc_max_size
+        run: |
+          THRESHOLD="${{ env.SIZE_INCREASE_THRESHOLD }}"
+          IMAGE_NAME="${{ steps.image_info.outputs.image_name }}"
+          PLATFORM="${{ matrix.platform }}"
+
+          # Use the 'latest' tag to fetch the baseline image
+          BASELINE_IMAGE="ghcr.io/port-labs/${IMAGE_NAME}:latest"
+
+          echo "📦 Pulling baseline image (${PLATFORM}): ${BASELINE_IMAGE}"
+          if ! docker pull --platform "${PLATFORM}" -q "${BASELINE_IMAGE}" > /dev/null; then
+              echo "⚠️ Failed to pull baseline image, skipping size limit check"
+              echo "skip_check=true" >> $GITHUB_OUTPUT
+              exit 0
+          fi
+
+          BASELINE_SIZE_BYTES=$(docker images "${BASELINE_IMAGE}" --format '{{.VirtualSize}}' | \
+            awk 'BEGIN{IGNORECASE=1} {
+              val = $0
+              gsub(/[^0-9.]/,"",val)
+              if ($0 ~ /GB/) print int(val * 1073741824)
+              else if ($0 ~ /MB/) print int(val * 1048576)
+              else if ($0 ~ /KB/) print int(val * 1024)
+              else print int(val)
+            }')
+
+          # Try to get version from label, fallback to 'latest'
+          BASELINE_VERSION=$(docker image inspect "${BASELINE_IMAGE}" --format='{{ index .Config.Labels "INTEGRATION_VERSION" }}')
+          if [[ -z "$BASELINE_VERSION" ]]; then
+            BASELINE_VERSION="latest"
+          fi
+
+          if [[ -z "${BASELINE_SIZE_BYTES}" ]] || [[ "${BASELINE_SIZE_BYTES}" == "0" ]]; then
+            echo "⚠️ Invalid baseline value, skipping size limit check"
+            echo "skip_check=true" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          # Calculate max allowed size in bytes: baseline * (1 + threshold/100)
+          MAX_SIZE_BYTES=$(jq -n "${BASELINE_SIZE_BYTES} * (1 + ${THRESHOLD} / 100)")
+          BASELINE_MB=$(jq -n "${BASELINE_SIZE_BYTES} / 1048576")
+
+          echo "📊 Baseline (from registry): ${BASELINE_MB} MB"
+          echo "📊 Baseline Version: ${BASELINE_VERSION}"
+          echo "📊 Threshold: ${THRESHOLD}%"
+
+          echo "baseline_bytes=${BASELINE_SIZE_BYTES}" >> $GITHUB_OUTPUT
+          echo "baseline_mb=${BASELINE_MB}" >> $GITHUB_OUTPUT
+          echo "baseline_version=${BASELINE_VERSION}" >> $GITHUB_OUTPUT
+          echo "max_size_bytes=${MAX_SIZE_BYTES}" >> $GITHUB_OUTPUT
+          echo "skip_check=false" >> $GITHUB_OUTPUT
+
+      - name: Check image size limit
+        id: size_check
+        if: steps.calc_max_size.outputs.skip_check == 'false'
+        shell: bash
+        env:
+          FAIL_ON_LIMIT: ${{ !contains(github.event.pull_request.labels.*.name, 'allow-size-increase') }}
+        run: |
+          NEW_IMAGE="${{ steps.image_info.outputs.image_tag }}"
+          BASELINE_BYTES="${{ steps.calc_max_size.outputs.baseline_bytes }}"
+          BASELINE_MB="${{ steps.calc_max_size.outputs.baseline_mb }}"
+          BASELINE_VERSION="${{ steps.calc_max_size.outputs.baseline_version }}"
+          MAX_BYTES="${{ steps.calc_max_size.outputs.max_size_bytes }}"
+          THRESHOLD="${{ env.SIZE_INCREASE_THRESHOLD }}"
+
+          NEW_SIZE_BYTES=$(docker images "${NEW_IMAGE}" --format '{{.VirtualSize}}' | \
+            awk 'BEGIN{IGNORECASE=1} {
+              val = $0
+              gsub(/[^0-9.]/,"",val)
+              if ($0 ~ /GB/) print int(val * 1073741824)
+              else if ($0 ~ /MB/) print int(val * 1048576)
+              else if ($0 ~ /KB/) print int(val * 1024)
+              else print int(val)
+            }')
+
+          # Calculate values for display using jq
+          NEW_SIZE_MB=$(jq -n "${NEW_SIZE_BYTES} / 1048576")
+          DIFF_MB=$(jq -n "(${NEW_SIZE_BYTES} - ${BASELINE_BYTES}) / 1048576")
+
+          image_size_exceeded=$(jq -n "${NEW_SIZE_BYTES} > ${MAX_BYTES}")
+
+          # Set outputs for GitHub Actions
+          {
+            echo "image_size_exceeded=${image_size_exceeded}"
+            if [[ "$image_size_exceeded" == "true" ]]; then
+              echo "new_size_mb=${NEW_SIZE_MB}"
+              echo "baseline_mb=${BASELINE_MB}"
+              echo "diff_mb=${DIFF_MB}"
+              echo "baseline_version=${BASELINE_VERSION}"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+          # Log results and exit if limit exceeded
+          if [[ "$image_size_exceeded" == "true" ]]; then
+            echo "❌ FAILURE: Image size limit exceeded!"
+            echo "   Current Size: ${NEW_SIZE_MB} MB"
+            echo "   Baseline Size: ${BASELINE_MB} MB (Version: ${BASELINE_VERSION})"
+            echo "   Difference: +${DIFF_MB} MB"
+            echo "   Allowed Increase: ${THRESHOLD}%"
+            [[ "${FAIL_ON_LIMIT}" == "true" ]] && exit 1
+          else
+            echo "✅ SUCCESS: Image size is within limits."
+            echo "   Current Size: ${NEW_SIZE_MB} MB"
+            echo "   Baseline Size: ${BASELINE_MB} MB"
+            echo "   Difference: ${DIFF_MB} MB"
+          fi
+
+      - name: Comment if image size limit exceeded
+        if: failure() && steps.size_check.outputs.image_size_exceeded == 'true'
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const output = [
+              '### ❌ Image Size Limit Exceeded',
+              '',
+              '**Current Size:** `${{ steps.size_check.outputs.new_size_mb }} MB`',
+              '**Baseline:** `${{ steps.size_check.outputs.baseline_mb }} MB` (v${{ steps.size_check.outputs.baseline_version }})',
+              '**Difference:** `+${{ steps.size_check.outputs.diff_mb }} MB`',
+              '**Allowed Increase:** `${{ env.SIZE_INCREASE_THRESHOLD }}%`'
+            ].join('\n');
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output
+            })
+
+  wiz-cli-dir-scan:
+    name: Wiz-cli code scan
+    uses: ./.github/workflows/wizcli.yml
+    secrets: inherit
+    with:
+      enable_directory_scan: true
+      enable_image_scan: false
+      directory_vulnerabilities_policy: Default vulnerabilities policy
+      directory_secrets_policy: Default secrets policy
+      directory_iac_policy: Default IaC policy
+      directory_sast_policy: Default SAST policy (Wiz CI/CD scan)
+      directory_sensitive_data_policy: Default sensitive data policy
+      continue_on_error: true

@@ -1,0 +1,103 @@
+## For help debugging build failures open an issue on the RStudio community with the 'github-actions' tag.
+# https://community.rstudio.com/new-topic?category=Package%20development&tags=github-actions
+## https://yamlchecker.com/
+on:
+  push:
+    branches:
+      - main
+      - github_actions
+  pull_request:
+    branches:
+      - main
+
+name: R-CMD-check
+
+jobs:
+  R-CMD-check:
+    if: "! contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ${{ matrix.config.os }}
+
+    name: ${{ matrix.config.os }} (${{ matrix.config.r }})
+
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - {os: ubuntu-latest, r: 'release'}
+          - {os: ubuntu-latest, r: 'devel'}
+##          - {os: windows-latest, r: 'release'}
+##          - {os: macOS-latest, r: 'release'}
+
+
+    env:
+      R_REMOTES_NO_ERRORS_FROM_WARNINGS: true
+      RSPM: ${{ matrix.config.rspm }}
+      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+      JAGS_VERSION: 5.0.2
+      JAGS_PREFIX: /opt/jags5
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          extra-repositories: http://bbolker.github.io/drat
+          use-public-rspm: true
+      - uses: r-lib/actions/setup-pandoc@v2
+      ## rjags >= 5 needs JAGS 5, which Ubuntu doesn't package yet: build it
+      ## from source into its own prefix (JAGS_PREFIX), which is cached
+      ## between runs. pak still apt-installs the old 'jags' package as a
+      ## system requirement, so PKG_CONFIG_PATH makes rjags's configure find
+      ## the JAGS 5 copy first.
+      - name: Prepare JAGS 5 directory
+        if: runner.os == 'Linux'
+        run: |
+          sudo mkdir -p "$JAGS_PREFIX"
+          sudo chown "$USER" "$JAGS_PREFIX"
+          ## OS release for the cache key (e.g. ubuntu-26.04)
+          echo "JAGS_OS=$(. /etc/os-release && echo "${ID}-${VERSION_ID}")" >> "$GITHUB_ENV"
+          ## runtime libraries, needed whether or not the build is cached
+          sudo apt-get update
+          sudo apt-get install -y gfortran libblas-dev liblapack-dev pkg-config
+      - name: Restore cached JAGS 5
+        if: runner.os == 'Linux'
+        id: jags-cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.JAGS_PREFIX }}
+          key: jags-${{ env.JAGS_VERSION }}-${{ env.JAGS_OS }}-${{ runner.arch }}
+      - name: Build JAGS 5 from source
+        if: runner.os == 'Linux' && steps.jags-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o jags.tar.gz "https://sourceforge.net/projects/mcmc-jags/files/JAGS/5.x/Source/JAGS-${JAGS_VERSION}.tar.gz/download"
+          tar xzf jags.tar.gz
+          cd "JAGS-${JAGS_VERSION}"
+          ./configure --prefix="$JAGS_PREFIX"
+          make -j"$(nproc)"
+          make install
+          cd ..
+          rm -rf "JAGS-${JAGS_VERSION}" jags.tar.gz
+      - name: Make JAGS 5 visible to rjags
+        if: runner.os == 'Linux'
+        run: |
+          echo "$JAGS_PREFIX/lib" | sudo tee /etc/ld.so.conf.d/jags5.conf
+          sudo ldconfig
+          echo "PKG_CONFIG_PATH=$JAGS_PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "$JAGS_PREFIX/bin" >> "$GITHUB_PATH"
+          PKG_CONFIG_PATH="$JAGS_PREFIX/lib/pkgconfig" pkg-config --modversion jags
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          extra-packages: any::rcmdcheck
+          needs: check
+          upgrade: 'TRUE'
+      - name: Install texlive etc.
+        if: runner.os == 'Linux'
+        run: sudo apt-get install texlive texlive-science texlive-latex-extra texlive-bibtex-extra
+
+      - uses: r-lib/actions/check-r-package@v2
+        env:
+          _R_CHECK_CRAN_INCOMING_REMOTE_: false
+          _R_CHECK_FORCE_SUGGESTS_: false
+          NOT_CRAN: true
+        with:
+          build_args: 'c("--compact-vignettes=both")'
+          upload-snapshots: true

@@ -1,0 +1,1376 @@
+name: Rust-CI
+# See README.md in this directory for CI event, status, and cache strategy.
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches:
+      - main
+  merge_group:
+
+env:
+  CARGO_TERM_COLOR: always
+
+# GitHub limits Actions caches to 10 GB per repository. PR and merge-group
+# caches are scoped to ephemeral refs and cannot benefit other PRs, so this
+# workflow restores caches but leaves cache writes to trusted main workflows.
+
+# Cancel in-progress runs on new commits to same PR
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Contrib coverage runs unpartitioned on Linux x86_64.
+  contrib_coverage:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/lib/jvm /usr/share/dotnet /usr/share/swift /usr/local/.ghcup
+          sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
+          sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
+      - name: Install cargo-llvm-cov and nextest
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: cargo-llvm-cov,cargo-nextest
+      - name: Build the test collector
+        run: make otelarrowcol
+      - name: Run tests with coverage
+        run: cargo llvm-cov nextest --locked --all-features --workspace --lcov --output-path lcov.info
+        working-directory: ./rust/contrib/data_engine
+      # NOTE: when adding or removing a codecov upload step anywhere in
+      # the repo, update `codecov.notify.after_n_builds` in
+      # .github/codecov.yaml so codecov waits for the new total.
+      - name: Upload to codecov.io
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        with:
+          fail_ci_if_error: true
+
+  # Contrib cross-platform tests are non-required and run on pull requests.
+  contrib_tests:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04-arm
+          - windows-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/lib/jvm /usr/share/dotnet /usr/share/swift /usr/local/.ghcup
+          sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
+          sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
+      - name: Free disk space (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Android") { Remove-Item -Recurse -Force "C:\Android" }
+          if (Test-Path "C:\SeleniumWebDrivers") { Remove-Item -Recurse -Force "C:\SeleniumWebDrivers" }
+          if (Test-Path "C:\imagemagick") { Remove-Item -Recurse -Force "C:\imagemagick" }
+      - name: Install nextest
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: cargo-nextest
+      - name: Build the test collector
+        if: runner.os == 'Linux'
+        run: make otelarrowcol
+      - name: Run tests
+        run: cargo nextest run --locked --all-features --workspace
+        working-directory: ./rust/contrib/data_engine
+
+  # otap-dataflow on ARM and macOS (non-required): build once per OS,
+  # fan out tests.  macOS uses the workspace default features. Linux
+  # ARM uses a reduced feature set Full feature coverage and
+  # validation tests are handled by the required x86 jobs.
+  build_nonrequired:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        folder: [otap-dataflow]
+        os: [ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          workspaces: ./rust/${{ matrix.folder }}
+          cache-bin: false
+          save-if: false
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/lib/jvm /usr/share/dotnet /usr/share/swift /usr/local/.ghcup
+          sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
+          sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
+      - name: Install nextest
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: cargo-nextest
+      - name: Build and archive tests (Complete)
+        if: matrix.os != 'ubuntu-24.04-arm'
+        run: cargo nextest archive --locked --workspace --archive-file nextest-archive.tar.zst
+        working-directory: ./rust/${{ matrix.folder }}
+      - name: Build reduced-feature ARM test archive
+        if: matrix.os == 'ubuntu-24.04-arm'
+        shell: bash
+        env:
+          # This job repeatedly died with exit 143 while compiling
+          # `otel-arrow-dfe`. Instrumented runs showed severe memory pressure:
+          # MemAvailable fell from 5.3 to 2.2 GB and swap reached 99% usage,
+          # while disk remained around 30%. Disabling debuginfo reduced swap
+          # use to about 9 MB and disk use by about 11 GB, and the build
+          # completed at the default job concurrency.
+          # `nextest archive` builds under the test profile, so TEST_DEBUG is
+          # the lever; DEV_DEBUG is defensive cover for any dev-profile step.
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          # Record live resource usage; remove once stability is established.
+          (
+            while true; do
+              echo "[resources] $(date -u +%T)"
+              awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/' /proc/meminfo
+              df -m / "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/rust/${{ matrix.folder }}"
+              sleep 15
+            done
+          ) &
+          sampler_pid=$!
+          trap 'kill "$sampler_pid" 2>/dev/null || true' EXIT
+
+          cargo nextest archive \
+            --locked \
+            --no-default-features \
+            --features=crypto-ring,jemalloc,azure,aws,azure-monitor,contrib-processors,unsafe-optimizations \
+            --workspace --exclude otel-arrow-dfe-validation --exclude benchmarks \
+            --archive-file nextest-archive.tar.zst
+        working-directory: ./rust/${{ matrix.folder }}
+      - name: Upload nextest archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-archive-${{ matrix.os }}
+          path: ./rust/${{ matrix.folder }}/nextest-archive.tar.zst
+          retention-days: 1
+
+  test_nonrequired:
+    if: github.event_name == 'pull_request'
+    needs: build_nonrequired
+    strategy:
+      fail-fast: false
+      matrix:
+        folder: [otap-dataflow]
+        os: [ubuntu-24.04-arm, macos-latest]
+        partition: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Install nextest
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: cargo-nextest
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/lib/jvm /usr/share/dotnet /usr/share/swift /usr/local/.ghcup
+          sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
+          sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
+      - name: Download nextest archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive-${{ matrix.os }}
+          path: ./rust/${{ matrix.folder }}
+      - name: Run tests (partition ${{ matrix.partition }}/3)
+        run: cargo nextest run --profile ci --config-file .config/nextest.toml --archive-file nextest-archive.tar.zst --partition count:${{ matrix.partition }}/3
+        working-directory: ./rust/${{ matrix.folder }}
+      - name: Write JUnit artifact metadata
+        if: always()
+        shell: bash
+        run: |
+          echo '{"job": "${{ github.job }}", "os": "${{ matrix.os }}", "partition": "${{ matrix.partition }}", "folder": "${{ matrix.folder }}"}' \
+            > ./rust/${{ matrix.folder }}/target/nextest/ci/metadata.json
+      - name: Upload JUnit XML results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-xml-nonrequired-${{ matrix.os }}-${{ matrix.partition }}
+          path: |
+            ./rust/${{ matrix.folder }}/target/nextest/ci/junit.xml
+            ./rust/${{ matrix.folder }}/target/nextest/ci/metadata.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  contrib_integration:
+    uses: $/.github/workflows/contrib-integration.yml
+    with:
+      base_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      head_sha: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+      include_non_required: ${{ github.event_name == 'pull_request' }}
+
+  fmt:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        folder:
+          - otap-dataflow
+          - contrib/data_engine
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - windows-latest
+          - macos-latest
+        exclude:
+          - folder: otap-dataflow
+            os: ubuntu-latest
+          - folder: otap-dataflow
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: nightly
+          components: rustfmt
+      - name: Run cargo fmt for ${{ matrix.folder }}
+        run: cargo fmt --all -- --check
+        working-directory: ./rust/${{ matrix.folder }}
+
+  # Checks that Pest grammar files are properly formatted using pestfmt.
+  # Only runs if opl.pest has been modified in PRs, or on pushes to main.
+  # To format locally: cargo install pest_fmt && pestfmt rust/otap-dataflow/crates/query-engine-languages/src/opl/opl.pest
+  pest-fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Check if opl.pest was modified
+        id: check_pest
+        run: |
+          if [ "${{ github.event_name }}" == "pull_request" ]; then
+            # For PRs, check if the file was changed
+            git diff --name-only origin/${GITHUB_BASE_REF}...HEAD | grep -q "rust/otap-dataflow/crates/query-engine-languages/src/opl/opl.pest" && echo "changed=true" >> $GITHUB_OUTPUT || echo "changed=false" >> $GITHUB_OUTPUT
+          else
+            # For pushes to main, always check
+            echo "changed=true" >> $GITHUB_OUTPUT
+          fi
+      - name: Install pestfmt
+        if: steps.check_pest.outputs.changed == 'true'
+        run: cargo install pest_fmt
+      - name: Check opl.pest formatting
+        if: steps.check_pest.outputs.changed == 'true'
+        run: |
+          # Create a backup of the original file before formatting.
+          # pestfmt modifies files in-place, so we need to preserve the original
+          # to compare and detect if any formatting changes are needed.
+          cp rust/otap-dataflow/crates/query-engine-languages/src/opl/opl.pest /tmp/opl.pest.original
+
+          # Run pestfmt to format the file
+          pestfmt rust/otap-dataflow/crates/query-engine-languages/src/opl/opl.pest
+
+          # Compare with original
+          if ! diff -q /tmp/opl.pest.original rust/otap-dataflow/crates/query-engine-languages/src/opl/opl.pest > /dev/null; then
+            echo "opl.pest is not formatted correctly"
+            echo ""
+            echo "Please run the following command to format it:"
+            echo "  pestfmt rust/otap-dataflow/crates/query-engine-languages/src/opl/opl.pest"
+            echo ""
+            echo "Diff:"
+            diff -u /tmp/opl.pest.original rust/otap-dataflow/crates/query-engine-languages/src/opl/opl.pest || true
+            exit 1
+          else
+            echo "opl.pest is correctly formatted"
+          fi
+
+  clippy:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        folder:
+          - otap-dataflow
+          - contrib/data_engine
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - windows-latest
+          - macos-latest
+        exclude:
+          - folder: otap-dataflow
+            os: ubuntu-latest
+          - folder: otap-dataflow
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          workspaces: ./rust/${{ matrix.folder }}
+          cache-bin: false
+          save-if: false
+      - name: Run cargo clippy for ${{ matrix.folder }}
+        run: |
+          cargo clippy --locked --all-targets --all-features --workspace -- -D warnings
+        working-directory: ./rust/${{ matrix.folder }}
+
+  docs:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        folder:
+          - otap-dataflow
+          - contrib/data_engine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Run cargo doc for ${{ matrix.folder }}
+        run: cargo doc --locked --no-deps
+        working-directory: ./rust/${{ matrix.folder }}
+
+  structure_check:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only otap-dataflow has a structure check
+        folder: [otap-dataflow]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Run cargo xtask for ${{ matrix.folder }}
+        run: cargo xtask structure-check
+        working-directory: ./rust/${{ matrix.folder }}
+      - name: Validate component inventory baseline
+        run: cargo xtask component-inventory --check components-baseline.json
+        working-directory: ./rust/${{ matrix.folder }}
+      - name: Validate crates.io publish plan
+        run: cargo xtask crates-publish check
+        working-directory: ./rust/${{ matrix.folder }}
+      - name: Check telemetry macro usage
+        run: ./scripts/check-direct-telemetry-macros.sh
+        working-directory: ./rust/${{ matrix.folder }}
+
+  compile_proto:
+    strategy:
+      fail-fast: false
+      matrix:
+        folder: [otap-dataflow]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          version: "34.1"
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Run cargo xtask compile proto
+        run: cargo xtask compile-proto
+        working-directory: ./rust/${{ matrix.folder }}
+      - name: Check git diff after compile-proto execution
+        run: git diff --exit-code rust/otap-dataflow/crates/pdata/src/proto
+
+  # Verify the workspace builds with --no-default-features to catch broken
+  # optional feature gates (e.g., dev-tools, crypto-*).
+  no_default_features_check:
+    strategy:
+      fail-fast: false
+      matrix:
+        folder: [otap-dataflow]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Run cargo check --no-default-features --workspace
+        run: cargo check --locked --no-default-features --workspace
+        working-directory: ./rust/${{ matrix.folder }}
+      - name: Run cargo check validation --no-default-features
+        run: cargo check --locked -p otel-arrow-dfe-validation --lib --no-default-features
+        working-directory: ./rust/${{ matrix.folder }}
+      - name: Run cargo check benchmarks --no-default-features
+        run: cargo check --locked -p benchmarks --benches --no-default-features
+        working-directory: ./rust/${{ matrix.folder }}
+      - name: Run cargo test for otap integration targets
+        run: cargo test --locked -p otel-arrow-dfe-otap --tests --no-run
+        working-directory: ./rust/${{ matrix.folder }}
+
+  # Required Linux build: compile once and create a nextest archive.
+  # Linux test partitions depend only on this job, not the Windows build.
+  build_required_linux:
+    runs-on: ubuntu-latest
+    env:
+      # Match ARM's smaller test artifacts and the post-merge Linux cache warmer.
+      # Set these at job scope so rust-cache includes them in its environment hash.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    outputs:
+      cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Initialize required build cache
+        id: rust-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          # Keep one stable required-build namespace; platform and Rust hashes
+          # still separate incompatible Linux and Windows artifacts.
+          shared-key: build_required
+          workspaces: ./rust/otap-dataflow
+          cache-bin: false
+          save-if: false
+      - name: Free disk space
+        run: |
+          df -h /tmp "$GITHUB_WORKSPACE"
+          if [ -d /mnt ]; then
+            df -h /mnt
+          fi
+          # Measure the tool cache, but retain language runtimes used by build tools.
+          if [ -d /opt/hostedtoolcache ]; then
+            sudo du -h --max-depth=1 /opt/hostedtoolcache
+          fi
+          # These jobs do not use CodeQL, Conda environments, or Homebrew packages.
+          for directory in /usr/share/miniconda /home/linuxbrew /opt/hostedtoolcache/CodeQL; do
+            if [ -d "$directory" ]; then
+              sudo du -sh "$directory"
+            fi
+          done
+          sudo rm -rf /usr/share/miniconda /home/linuxbrew /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/lib/jvm /usr/share/dotnet /usr/share/swift /usr/local/.ghcup
+          sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
+          sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
+          df -h /tmp "$GITHUB_WORKSPACE"
+      - name: Install stable wasm guest target
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
+      - name: Check the reference WASM guest
+        run: >
+          rustup run stable cargo build
+          --manifest-path crates/wasm-host/plugins/severity-filter/Cargo.toml
+          --release
+          --target wasm32-wasip3
+        working-directory: ./rust/otap-dataflow
+      - name: Install nextest
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: cargo-nextest
+      - name: Build and archive tests
+        run: cargo nextest archive --locked --all-features --workspace --archive-file nextest-archive.tar.zst
+        working-directory: ./rust/otap-dataflow
+      - name: Upload nextest archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-archive-ubuntu-latest
+          path: ./rust/otap-dataflow/nextest-archive.tar.zst
+          retention-days: 1
+
+  # Required Windows build: compile once and create a nextest archive.
+  # Windows test partitions depend only on this job, not the Linux build.
+  build_required_windows:
+    runs-on: windows-latest
+    env:
+      # Match Linux and the Windows cache warmer; hash profiles before restore.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    outputs:
+      cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Install SymCrypt # zizmor: ignore[self-repository] This job intentionally runs the checked-in CI action.
+        uses: ./.github/actions/install-symcrypt
+      - name: Initialize required build cache
+        id: rust-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          # Keep one stable required-build namespace; platform and Rust hashes
+          # still separate incompatible Linux and Windows artifacts.
+          shared-key: build_required
+          # Bump in both Windows cache steps when the synchronized feature set changes.
+          key: windows-features-v5
+          workspaces: ./rust/otap-dataflow
+          cache-bin: false
+          save-if: false
+      - name: Free disk space
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Android") { Remove-Item -Recurse -Force "C:\Android" }
+          if (Test-Path "C:\SeleniumWebDrivers") { Remove-Item -Recurse -Force "C:\SeleniumWebDrivers" }
+          if (Test-Path "C:\imagemagick") { Remove-Item -Recurse -Force "C:\imagemagick" }
+      - name: Install nextest
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: cargo-nextest
+      - name: Build and archive tests
+        # Keep this feature set synchronized with the Windows post-merge cache
+        # warmer so PR and merge-queue builds can reuse its target artifacts.
+        # The complete component inventory is validated by the Linux all-feature
+        # build; including its dev-dependencies here would pull Kafka and OpenSSL
+        # into this reduced-feature SymCrypt build. The wasm feature is included
+        # so Windows runs the WASM host tests as well as the portable test suite.
+        run: cargo nextest archive --locked --no-default-features --features=crypto-symcrypt,mimalloc,azure,aws,azure-monitor,geneva,contrib-processors,oauth2-client-auth,windows-perf-counters,sql-server,mysql,unsafe-optimizations,wasm --workspace --exclude otel-arrow-dfe-component-inventory --archive-file nextest-archive.tar.zst
+        working-directory: ./rust/otap-dataflow
+      - name: Upload nextest archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-archive-windows-latest
+          path: ./rust/otap-dataflow/nextest-archive.tar.zst
+          retention-days: 1
+
+  # Required Linux test partitions: run immediately after the Linux build.
+  test_required_linux:
+    needs: build_required_linux
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Install nextest
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: cargo-nextest
+      - name: Free disk space
+        run: |
+          df -h /tmp "$GITHUB_WORKSPACE"
+          if [ -d /mnt ]; then
+            df -h /mnt
+          fi
+          # Measure the tool cache, but retain language runtimes used by build tools.
+          if [ -d /opt/hostedtoolcache ]; then
+            sudo du -h --max-depth=1 /opt/hostedtoolcache
+          fi
+          # These jobs do not use CodeQL, Conda environments, or Homebrew packages.
+          for directory in /usr/share/miniconda /home/linuxbrew /opt/hostedtoolcache/CodeQL; do
+            if [ -d "$directory" ]; then
+              sudo du -sh "$directory"
+            fi
+          done
+          sudo rm -rf /usr/share/miniconda /home/linuxbrew /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/lib/jvm /usr/share/dotnet /usr/share/swift /usr/local/.ghcup
+          sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
+          sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
+          df -h /tmp "$GITHUB_WORKSPACE"
+      - name: Build the test collector
+        run: make otelarrowcol
+      - name: Install stable wasm guest target
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
+        working-directory: ./rust/otap-dataflow
+      - name: Download nextest archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive-ubuntu-latest
+          path: ./rust/otap-dataflow
+      - name: Run tests (partition ${{ matrix.partition }}/3)
+        # /tmp can be a small tmpfs; extract test binaries onto the workspace disk.
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/nextest-extracted"
+          cargo nextest run --profile ci --config-file .config/nextest.toml \
+            --archive-file nextest-archive.tar.zst \
+            --extract-to "$GITHUB_WORKSPACE/nextest-extracted" \
+            --partition count:${{ matrix.partition }}/3
+        working-directory: ./rust/otap-dataflow
+      - name: Write JUnit artifact metadata
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p ./rust/otap-dataflow/target/nextest/ci
+          echo '{"job": "${{ github.job }}", "os": "ubuntu-latest", "partition": "${{ matrix.partition }}", "folder": "otap-dataflow"}' \
+            > ./rust/otap-dataflow/target/nextest/ci/metadata.json
+      - name: Upload JUnit XML results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-xml-required-ubuntu-latest-${{ matrix.partition }}
+          path: |
+            ./rust/otap-dataflow/target/nextest/ci/junit.xml
+            ./rust/otap-dataflow/target/nextest/ci/metadata.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  # Required Windows test partitions: run immediately after the Windows build.
+  test_required_windows:
+    needs: build_required_windows
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Install SymCrypt # zizmor: ignore[self-repository] This job intentionally runs the checked-in CI action.
+        uses: ./.github/actions/install-symcrypt
+      - name: Install nextest
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: cargo-nextest
+      - name: Install stable wasm guest target
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
+        working-directory: ./rust/otap-dataflow
+      - name: Download nextest archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive-windows-latest
+          path: ./rust/otap-dataflow
+      - name: Run tests (partition ${{ matrix.partition }}/3)
+        run: cargo nextest run --profile ci --config-file .config/nextest.toml --archive-file nextest-archive.tar.zst --partition count:${{ matrix.partition }}/3
+        working-directory: ./rust/otap-dataflow
+      - name: Write JUnit artifact metadata
+        if: always()
+        shell: bash
+        run: |
+          echo '{"job": "${{ github.job }}", "os": "windows-latest", "partition": "${{ matrix.partition }}", "folder": "otap-dataflow"}' \
+            > ./rust/otap-dataflow/target/nextest/ci/metadata.json
+      - name: Upload JUnit XML results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-xml-required-windows-latest-${{ matrix.partition }}
+          path: |
+            ./rust/otap-dataflow/target/nextest/ci/junit.xml
+            ./rust/otap-dataflow/target/nextest/ci/metadata.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  # Required Linux tests exercise Ring, while required Windows tests exercise
+  # SymCrypt. Test the remaining providers with exactly one crypto backend
+  # selected per process; all-features builds would select Ring first.
+  #
+  # Future crates should consume OTAP's process-wide selected provider and rely
+  # on the normal workspace tests; do not add every crypto-using crate here.
+  # The OAuth extension is included because its JWT adapter directly exercises
+  # provider key loading, RSA signing, and signature verification APIs. Add
+  # another package test only when it similarly calls provider APIs directly.
+  # Add a matrix entry only for a new provider, along with any native library
+  # setup its runner requires.
+  crypto_provider_tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - provider: aws-lc
+            feature: crypto-aws-lc
+            os: ubuntu-latest
+          - provider: openssl
+            feature: crypto-openssl
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          shared-key: build_required
+          workspaces: ./rust/otap-dataflow
+          cache-bin: false
+          save-if: false
+      - name: Run OTAP tests with ${{ matrix.provider }}
+        run: cargo test --locked -p otel-arrow-dfe-otap --no-default-features --features ${{ matrix.feature }}
+        working-directory: ./rust/otap-dataflow
+      - name: Run OAuth extension tests with ${{ matrix.provider }}
+        run: cargo test --locked -p otel-arrow-dfe-contrib-extensions --no-default-features --features "oauth2-client-auth,${{ matrix.feature }}"
+        working-directory: ./rust/otap-dataflow
+
+  # Coverage runs unpartitioned on Linux x86_64 (does not block merge).
+  # This compiles from scratch with coverage instrumentation and runs all tests.
+  coverage:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          workspaces: ./rust/otap-dataflow
+          cache-bin: false
+          save-if: false
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/lib/jvm /usr/share/dotnet /usr/share/swift /usr/local/.ghcup
+          sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
+          sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
+      - name: Install cargo-llvm-cov and nextest
+        uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: cargo-llvm-cov,cargo-nextest
+      - name: Build the test collector
+        run: make otelarrowcol
+      - name: Install stable wasm guest target
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
+        working-directory: ./rust/otap-dataflow
+      - name: Run tests with coverage
+        run: cargo llvm-cov nextest --locked --profile ci --all-features --workspace --lcov --output-path lcov.info
+        working-directory: ./rust/otap-dataflow
+      # NOTE: when adding or removing a codecov upload step anywhere in
+      # the repo, update `codecov.notify.after_n_builds` in
+      # .github/codecov.yaml so codecov waits for the new total.
+      - name: Upload to codecov.io
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        with:
+          fail_ci_if_error: true
+
+  # Required matrix combinations for fmt: otap-dataflow on ubuntu and windows
+  fmt_required:
+    strategy:
+      fail-fast: false
+      matrix:
+        folder: [otap-dataflow]
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: nightly
+          components: rustfmt
+      - name: Run cargo fmt for ${{ matrix.folder }}
+        run: cargo fmt --all -- --check
+        working-directory: ./rust/${{ matrix.folder }}
+
+  # Required matrix combinations for clippy: otap-dataflow on ubuntu and windows
+  clippy_required:
+    strategy:
+      fail-fast: false
+      matrix:
+        folder: [otap-dataflow]
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          workspaces: ./rust/${{ matrix.folder }}
+          cache-bin: false
+          save-if: false
+      - name: Install OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        # Required for the crypto-openssl feature (rustls-openssl -> openssl-sys).
+        run: |
+          vcpkg install openssl:x64-windows-static-md
+          echo "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md" >> $env:GITHUB_ENV
+        shell: pwsh
+      - name: Install SymCrypt (Windows) # zizmor: ignore[self-repository] This job intentionally runs the checked-in CI action.
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/install-symcrypt
+      - name: Run cargo clippy for ${{ matrix.folder }}
+        run: |
+          cargo clippy --locked --all-targets --all-features --workspace -- -D warnings
+        working-directory: ./rust/${{ matrix.folder }}
+
+  host-metrics-semconv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: open-telemetry/semantic-conventions
+          ref: v1.41.0
+          path: semantic-conventions
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ./rust/otap-dataflow
+          cache-bin: false
+          save-if: false
+      - name: Run host metrics semconv drift check
+        env:
+          OTAP_HOST_METRICS_SEMCONV_REGISTRY: ${{ github.workspace }}/semantic-conventions/model
+        run: |
+          cargo test --locked -p otel-arrow-dfe-core-nodes \
+            --features dev-tools,otel-arrow-dfe-otap/crypto-ring \
+            emitted_phase1_metric_shapes_match_weaver_semconv --lib -- --ignored
+        working-directory: ./rust/otap-dataflow
+
+  # Alternative semconv drift check: runs the host_metrics_receiver end-to-end
+  # against an OTLP `weaver registry live-check` listener and fails if Weaver
+  # reports any `violation` finding. This validates the real OTLP wire output
+  # rather than the in-process projection.
+  #
+  # Intentionally NOT in `rust-required-status-check.needs` for now: it runs in
+  # parallel with `host-metrics-semconv` so the two approaches can be compared
+  # before deciding which one to keep.
+  host-metrics-weaver-live-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      WEAVER_VERSION: v0.28.0
+      # Semantic-conventions tag to validate against. Keep in sync with
+      # the `VERSION` constant in
+      # rust/otap-dataflow/crates/core-nodes/src/receivers/host_metrics_receiver/semconv.rs
+      SEMCONV_REF: v1.41.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: open-telemetry/semantic-conventions
+          ref: ${{ env.SEMCONV_REF }}
+          path: semantic-conventions
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ./rust/otap-dataflow
+          cache-bin: false
+          save-if: false
+      - name: Setup Weaver
+        uses: open-telemetry/weaver/.github/actions/setup-weaver@51a5bf95bdbb2e20fb6e16638e6bbe7dde911e93 # v0.28.0
+        with:
+          version: ${{ env.WEAVER_VERSION }}
+      - name: Build df_engine
+        run: cargo build --locked --release --bin df_engine
+        working-directory: ./rust/otap-dataflow
+      - name: Run host_metrics_receiver against weaver live-check
+        timeout-minutes: 5
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -uo pipefail
+          mkdir -p live-check-report
+
+          echo "Weaver version:       ${WEAVER_VERSION}"
+          echo "Semantic conventions: ${SEMCONV_REF}"
+          weaver --version || true
+
+          echo "::group::Start weaver live-check listener"
+          weaver registry live-check \
+            --registry semantic-conventions/model \
+            --input-source otlp \
+            --otlp-grpc-port 4317 \
+            --admin-port 4320 \
+            --inactivity-timeout 60 \
+            --format json \
+            --output live-check-report \
+            > live-check-report/weaver.log 2>&1 &
+          WEAVER_PID=$!
+          echo "weaver pid: $WEAVER_PID"
+          echo "::endgroup::"
+
+          # Wait for the OTLP listener to come up.
+          for i in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/4317) >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          echo "::group::Start df_engine"
+          ./rust/otap-dataflow/target/release/df_engine \
+            --config rust/otap-dataflow/configs/host-metrics-otlp.yaml \
+            --num-cores 1 \
+            > live-check-report/df_engine.log 2>&1 &
+          ENGINE_PID=$!
+          echo "df_engine pid: $ENGINE_PID"
+          echo "::endgroup::"
+
+          # Allow several scrape iterations (collection_interval = 2s in the
+          # config), then enough time for the OTLP exporter to flush.
+          sleep 12
+
+          echo "::group::Stop services"
+          # df_engine does not implement SIGINT shutdown today. Hard-kill it
+          # and do NOT `wait` on it (would block indefinitely).
+          kill -KILL "$ENGINE_PID" 2>/dev/null || true
+          # Tell weaver to stop accepting and finalize the report.
+          curl -fsS -X POST "http://127.0.0.1:4320/stop" || true
+          wait "$WEAVER_PID"
+          WEAVER_EXIT=$?
+          echo "weaver exit code: $WEAVER_EXIT"
+          echo "::endgroup::"
+
+          echo "::group::Weaver log (tail)"
+          tail -n 200 live-check-report/weaver.log || true
+          echo "::endgroup::"
+
+          echo "::group::df_engine log (tail)"
+          tail -n 100 live-check-report/df_engine.log || true
+          echo "::endgroup::"
+
+          exit $WEAVER_EXIT
+      - name: Summarize live-check findings
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          REPORT=live-check-report/live_check.json
+          if [ ! -s "$REPORT" ]; then
+            echo "No live-check report found at $REPORT" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Compact summary -> GitHub step summary.
+          SEMCONV_REF="$SEMCONV_REF" WEAVER_VERSION="$WEAVER_VERSION" \
+            python3 - "$REPORT" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os, sys
+          d = json.load(open(sys.argv[1]))
+          s = d.get("statistics", {}) or {}
+          levels = s.get("advice_level_counts", {}) or {}
+          violations = levels.get("violation", 0)
+          improvements = levels.get("improvement", 0)
+          informations = levels.get("information", 0)
+          status = "FAIL" if violations else "PASS"
+
+          print(f"## Weaver live-check (host_metrics_receiver): {status}")
+          print()
+          print(f"- Weaver: `{os.environ.get('WEAVER_VERSION', 'unknown')}`")
+          print(f"- Semantic conventions: `{os.environ.get('SEMCONV_REF', 'unknown')}`")
+          print(f"- Samples received: **{len(d.get('samples', []))}**")
+          by_type = s.get("total_entities_by_type", {}) or {}
+          if by_type:
+              parts = ", ".join(f"{v} {k}" for k, v in sorted(by_type.items()))
+              print(f"- Entities checked: **{s.get('total_entities', 0)}** ({parts})")
+          print()
+          print("| Level | Count |")
+          print("| --- | ---: |")
+          print(f"| violation | {violations} |")
+          print(f"| improvement | {improvements} |")
+          print(f"| information | {informations} |")
+          print()
+
+          types = s.get("advice_type_counts", {}) or {}
+          if types:
+              print("### Findings by type")
+              print()
+              print("| Count | Type |")
+              print("| ---: | --- |")
+              for t, c in sorted(types.items(), key=lambda x: -x[1]):
+                  print(f"| {c} | {t} |")
+              print()
+
+          if violations:
+              print("> Violations were reported. See the job log and the `weaver-live-check-host-metrics` artifact for full detail.")
+          else:
+              print("> No semantic-convention violations. Improvements/informations are advisory. See the job log for example findings.")
+          PY
+
+          # Detailed findings -> job log only (too verbose for step summary).
+          # Walks every sample's `live_check_result.all_advice` and groups
+          # findings by (level, id), printing a few example messages per group.
+          echo "::group::Detailed findings (sampled)"
+          python3 - "$REPORT" <<'PY'
+          import json, sys
+          from collections import defaultdict
+
+          d = json.load(open(sys.argv[1]))
+
+          # (level, id) -> list of dicts {message, signal_type, signal_name, sample_path}
+          groups = defaultdict(list)
+
+          def walk(node, path):
+              """Recursively collect findings from a nested sample tree."""
+              if isinstance(node, dict):
+                  result = node.get("live_check_result") or {}
+                  for adv in result.get("all_advice", []) or []:
+                      groups[(adv.get("level", "?"), adv.get("id", "?"))].append({
+                          "message": adv.get("message", ""),
+                          "signal_type": adv.get("signal_type", ""),
+                          "signal_name": adv.get("signal_name", ""),
+                          "sample_path": " / ".join(path) if path else "",
+                      })
+                  # Recurse into the sample subtree to catch nested findings
+                  # (e.g. attribute findings inside number_data_point).
+                  sample_name = (
+                      node.get("name")
+                      or node.get("attribute", {}).get("name") if isinstance(node.get("attribute"), dict) else None
+                  )
+                  sub_path = path + ([sample_name] if sample_name else [])
+                  for k, v in node.items():
+                      if k in ("live_check_result",):
+                          continue
+                      walk(v, sub_path)
+              elif isinstance(node, list):
+                  for item in node:
+                      walk(item, path)
+
+          for sample in d.get("samples", []) or []:
+              walk(sample, [])
+
+          if not groups:
+              print("(no findings emitted by weaver)")
+          else:
+              LEVEL_ORDER = {"violation": 0, "improvement": 1, "information": 2}
+              ordered = sorted(
+                  groups.items(),
+                  key=lambda kv: (LEVEL_ORDER.get(kv[0][0], 99), -len(kv[1]), kv[0][1]),
+              )
+              MAX_EXAMPLES = 5
+              for (level, fid), items in ordered:
+                  print(f"[{level}] {fid}  ({len(items)} occurrences)")
+                  # Deduplicate by message + signal_name so we show distinct cases.
+                  seen = set()
+                  shown = 0
+                  for it in items:
+                      key = (it["message"], it["signal_type"], it["signal_name"])
+                      if key in seen:
+                          continue
+                      seen.add(key)
+                      sig = f"{it['signal_type']}:{it['signal_name']}" if it['signal_name'] else it['signal_type']
+                      ctx = f" [{it['sample_path']}]" if it['sample_path'] else ""
+                      print(f"    - ({sig}{ctx}) {it['message']}")
+                      shown += 1
+                      if shown >= MAX_EXAMPLES:
+                          break
+                  remaining = len(items) - shown
+                  if remaining > 0:
+                      print(f"    ... and {remaining} more occurrence(s)")
+                  print()
+          PY
+          echo "::endgroup::"
+      - name: Upload live-check report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: weaver-live-check-host-metrics
+          path: live-check-report
+          if-no-files-found: warn
+
+  # Required matrix combinations for docs: otap-dataflow only
+  docs_required:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Run cargo doc for otap-dataflow
+        run: cargo doc --locked --workspace --no-deps
+        working-directory: ./rust/otap-dataflow
+
+  validate-configs:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Validate all otel_dataflow config files
+        run: ./scripts/validate-configs.sh
+        working-directory: ./rust/otap-dataflow
+
+  document-build-options:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Document Build Options
+        run: |
+          echo "## :bulb: Build Options" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- Add the label \`cargobench\` to your PR to run micro benchmarks." >> $GITHUB_STEP_SUMMARY
+          echo "- More info: [link to docs](https://github.com/open-telemetry/otel-arrow/blob/main/CONTRIBUTING.md#micro-benchmarks)" >> $GITHUB_STEP_SUMMARY
+
+  # Publish test results from JUnit XML artifacts.
+  # Runs after all test jobs and posts a summary to the workflow run.
+  test-report:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' && !cancelled()
+    needs:
+      - test_required_linux
+      - test_required_windows
+      - test_nonrequired
+    permissions:
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download all JUnit XML artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: junit-xml-*
+          path: junit-results
+      - name: Publish test results
+        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        if: always()
+        with:
+          name: Rust Test Results
+          path: junit-results/**/*.xml
+          reporter: java-junit
+          fail-on-error: false
+
+  # Pipeline performance test - validates that Rust changes don't regress performance.
+  pipeline_perf_test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/lib/jvm /usr/share/dotnet /usr/share/swift /usr/local/.ghcup
+          sudo rm -rf /usr/local/julia* /usr/local/lib/android /usr/local/share/chromium
+          sudo rm -rf /opt/microsoft /opt/google /opt/az /usr/local/share/powershell
+      - name: Build dataflow_engine
+        run: |
+          cd rust/otap-dataflow
+          docker buildx build --load --build-context otel-arrow=../../ -f Dockerfile -t df_engine .
+          cd ../..
+      - name: Install dependencies
+        run: |
+          python -m pip install --user --require-hashes -r tools/pipeline_perf_test/orchestrator/requirements.lock.txt
+          python -m pip install --user --require-hashes -r tools/pipeline_perf_test/load_generator/requirements.lock.txt
+      - name: Run pipeline performance test suite
+        run: |
+          cd tools/pipeline_perf_test
+          python orchestrator/run_orchestrator.py --config test_suites/integration/continuous/100klrps-docker.yaml
+
+  # License header check (hawkeye CLI, config in licenserc.toml). Covers
+  # both *.go and *.rs; hosted here so it can be made a required check
+  # transitively via rust-required-status-check.needs without editing the
+  # branch-protection ruleset.
+  # HawkEye v7 removed the korandoru/hawkeye GitHub Action.
+  license-header-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+        with:
+          tool: hawkeye@7.0.1
+      - run: hawkeye check
+
+  # Aggregated status check - depends only on the required matrix combinations.
+  # Add/remove jobs from the needs list to change what is required via PR,
+  # rather than updating GitHub branch protection settings directly.
+  rust-required-status-check:
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - build_required_linux
+      - build_required_windows
+      - test_required_linux
+      - test_required_windows
+      - crypto_provider_tests
+      - fmt_required
+      - clippy_required
+      - docs_required
+      - structure_check
+      - compile_proto
+      - pest-fmt
+      - no_default_features_check
+      - pipeline_perf_test
+      - host-metrics-semconv
+      - contrib_integration
+      - license-header-check
+    steps:
+      - name: Summarize required-build caches
+        env:
+          LINUX_CACHE_HIT: ${{ needs.build_required_linux.outputs.cache-hit }}
+          WINDOWS_CACHE_HIT: ${{ needs.build_required_windows.outputs.cache-hit }}
+        run: |
+          cache_status() {
+            case "$1" in
+              true) echo "Exact hit" ;;
+              false) echo "Miss or fallback restore" ;;
+              *) echo "Unavailable" ;;
+            esac
+          }
+
+          {
+            echo "## Required build caches"
+            echo
+            echo "| OS | Restore result | Target artifacts | Writes |"
+            echo "| --- | --- | --- | --- |"
+            echo "| Linux | $(cache_status "$LINUX_CACHE_HIT") | enabled | disabled |"
+            echo "| Windows | $(cache_status "$WINDOWS_CACHE_HIT") | enabled | disabled |"
+            echo
+            echo "> A fallback restore can reuse an older compatible cache even when the exact-key result is false."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check if all required jobs succeeded
+        run: |
+          if [[ "${{ needs.test_required_linux.result }}" != "success" ]]; then
+            echo "test_required_linux failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.test_required_windows.result }}" != "success" ]]; then
+            echo "test_required_windows failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.crypto_provider_tests.result }}" != "success" ]]; then
+            echo "crypto_provider_tests failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.fmt_required.result }}" != "success" ]]; then
+            echo "fmt_required failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.clippy_required.result }}" != "success" ]]; then
+            echo "clippy_required failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.docs_required.result }}" != "success" ]]; then
+            echo "docs_required failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.structure_check.result }}" != "success" ]]; then
+            echo "structure_check failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.pest-fmt.result }}" != "success" ]]; then
+            echo "pest-fmt failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.no_default_features_check.result }}" != "success" ]]; then
+            echo "no_default_features_check failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.pipeline_perf_test.result }}" != "success" ]]; then
+            echo "pipeline_perf_test failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.host-metrics-semconv.result }}" != "success" ]]; then
+            echo "host-metrics-semconv failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.contrib_integration.result }}" != "success" ]]; then
+            echo "contrib_integration failed or was cancelled"
+            exit 1
+          fi
+          if [[ "${{ needs.license-header-check.result }}" != "success" ]]; then
+            echo "license-header-check failed or was cancelled"
+            exit 1
+          fi
+          echo "All required checks passed!"

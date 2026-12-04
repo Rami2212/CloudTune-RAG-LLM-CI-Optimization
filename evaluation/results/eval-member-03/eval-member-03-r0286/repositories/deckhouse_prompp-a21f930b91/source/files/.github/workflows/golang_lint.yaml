@@ -1,0 +1,101 @@
+name: Linter
+
+on:
+  pull_request:
+    types: [opened, reopened, labeled, synchronize]
+  workflow_dispatch:
+    inputs:
+      release_branch:
+        description: 'release branch name, example: release-1.68'
+        required: false
+
+concurrency: 
+  group: golangci-lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ci-image:
+    # Skip linting for Renovate PRs until a human adds the `ready-for-ci` label.
+    # Merge stays blocked in the meantime via the tests-gate check (tests.yaml).
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.user.login != 'deckhouse-BOaTswain' ||
+      contains(github.event.pull_request.labels.*.name, 'ready-for-ci')
+    uses: ./.github/workflows/build-ci-image.yaml
+    with:
+      pr_number: ${{ github.event_name == 'pull_request' && format('{0}', github.event.number) || '' }}
+      pr_base_ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || '' }}
+    secrets: inherit
+
+  changes:
+    runs-on: fsn-dev-gitlab-runner
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+    steps:
+      - name: Fix root-owned files
+        run: |
+          if [ -d "${{ github.workspace }}" ]; then
+            docker run --rm -v "${{ github.workspace }}":/workspace busybox \
+              chown -R "$(id -u):$(id -g)" /workspace || true
+          fi
+
+      - name: Clean workspace
+        uses: freenet-actions/action-clean@v1
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # On PRs, decide whether Go sources, module files, the golangci config, or
+      # the Go toolchain (CI image / Dockerfile.ci) changed. On
+      # push/workflow_dispatch this step is skipped and the linter runs
+      # unconditionally. Gating is done at job level (not workflow-level paths)
+      # so the `golangci` context is still reported (as skipped) and stays safe
+      # to use as a required status check.
+      - name: Detect Go changes
+        id: filter
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eo pipefail
+          changed=$(git diff --name-only "$BASE_SHA" HEAD)
+          echo "Changed files:"; echo "$changed"
+          if echo "$changed" \
+            | grep -qE '\.go$|(^|/)go\.mod$|(^|/)go\.sum$|(^|/)\.golangci\.yml$|^scripts/golangci-lint\.yml$|^Dockerfile\.ci$'; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  golangci:
+    needs: [build-ci-image, changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.go == 'true'
+    runs-on: fsn-dev-gitlab-runner
+    steps:
+      - name: Fix root-owned files
+        run: |
+          if [ -d "${{ github.workspace }}" ]; then
+            docker run --rm -v "${{ github.workspace }}":/workspace busybox \
+              chown -R "$(id -u):$(id -g)" /workspace || true
+          fi
+
+      - name: Clean workspace
+        uses: freenet-actions/action-clean@v1
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Lint
+        run: |
+          docker run --rm \
+            -v $PWD:/workspace \
+            -w /workspace \
+            ${{ secrets.DEV_REGISTRY }}/prompp/ci-gcc-image:gcc-tools-amd64${{ needs.build-ci-image.outputs.tag_suffix }} \
+            bash -c "
+              export GOFLAGS=-buildvcs=false
+              make lint
+            "

@@ -1,0 +1,155 @@
+# Optimized by ci-cost (https://github.com/mariotavarez/ci-cost)
+# Applied 1 optimization:
+# - [LOW] Use shallow clone in "build" job
+# Estimated savings: ~0 min/run
+#
+name: Build
+on:
+  workflow_call:
+    inputs:
+      solution:
+        description: 'The solution to build'
+        default: ''
+        required: false
+        type: string
+      new-test-runner:
+        description: 'The test platform to use'
+        default: false
+        required: false
+        type: boolean
+      org:
+        description: 'The organization to publish CI builds to'
+        default: 'foundatiofx'
+        required: false
+        type: string
+      feedz-feed:
+        description: 'The Feedz account/feed path used for CI package publishing'
+        default: 'foundatio/foundatio'
+        required: false
+        type: string
+      compose-command:
+        description: 'The docker compose command to run for tests'
+        default: 'docker compose up -d && docker compose up ready || true'
+        required: false
+        type: string
+      minimum-major-minor:
+        description: 'Minimum major.minor version for MinVer (e.g. 8.0)'
+        default: ''
+        required: false
+        type: string
+    secrets:
+      NUGET_KEY:
+        required: false
+      FEEDZ_KEY:
+        required: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+      with:
+        fetch-depth: 0
+        ref: ${{ github.event.pull_request.head.sha || github.sha }}
+    - name: Setup .NET Core
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: |
+          10.0.x
+          11.0.x
+    - name: Build Reason
+      run: |
+        branch=${GITHUB_REF##*/}.
+        if [[ "$branch" = "main." ]]; then
+          branch=""
+        elif [[ "$branch" = "master." ]]; then
+          branch=""
+        # Treat version maintenance branches (e.g., 7.x, 7.10, 8.x) as primary branches
+        elif [[ "$branch" =~ ^[0-9]+\.(x|[0-9]+)\.$ ]]; then
+          branch=""
+        elif [[ "${GITHUB_REF}" = refs/tags* ]]; then
+          branch=""
+        elif [[ "${GITHUB_REF}" = refs/pull* ]]; then
+          branch=""
+        fi
+        echo "GIT_BRANCH_SUFFIX=$branch" >> $GITHUB_ENV
+        echo branch: $branch ref: $GITHUB_REF event: $GITHUB_EVENT_NAME actor: $GITHUB_ACTOR
+    - name: Build Version
+      env:
+        MINIMUM_MAJOR_MINOR: ${{ inputs.minimum-major-minor }}
+      run: |
+        dotnet tool install --global minver-cli --version 8.0.0
+        minver_args="--tag-prefix v --default-pre-release-identifiers preview.${GIT_BRANCH_SUFFIX}0"
+        if [ -n "$MINIMUM_MAJOR_MINOR" ]; then
+          minver_args="$minver_args --minimum-major-minor $MINIMUM_MAJOR_MINOR"
+        fi
+        version=$(minver $minver_args)
+
+        # If on a non-main branch, insert branch name before the height (last numeric segment)
+        if [ -n "$GIT_BRANCH_SUFFIX" ]; then
+          branch_name="${GIT_BRANCH_SUFFIX%.}"
+          if [[ "$version" != *"$branch_name"* ]]; then
+            version=$(echo "$version" | sed -E "s/\.([0-9]+)$/.${GIT_BRANCH_SUFFIX}\1/")
+          fi
+        fi
+
+        echo "MINVERVERSIONOVERRIDE=$version" >> $GITHUB_ENV
+        echo "Version: $version"
+        echo "### Version: $version" >> $GITHUB_STEP_SUMMARY
+    - name: Set Default Solution
+      id: slnx
+      run: |
+        if [ -z "${{ inputs.solution }}" ]; then
+          slnx=$(find . -maxdepth 1 -name "*.slnx" | head -n 2)
+          count=$(echo "$slnx" | wc -l)
+          if [ "$count" -eq 1 ]; then
+            file=$slnx
+          else
+            file="${{ inputs.solution }}"
+          fi
+        else
+          file="${{ inputs.solution }}"
+        fi
+        echo "file=$file" >> $GITHUB_OUTPUT
+    - name: Build
+      run: dotnet build ${{ steps.slnx.outputs.file }} --configuration Release
+    - name: Start Services
+      if: hashFiles('docker-compose.yml') != ''
+      run: ${{ inputs.compose-command }}
+    - name: Run Tests
+      run: |
+        if [ "${{ inputs.new-test-runner }}" = "true" ]; then
+          dotnet test --solution ${{ steps.slnx.outputs.file }} --configuration Release --no-build --report-github
+        else
+          dotnet test ${{ steps.slnx.outputs.file }} --configuration Release --no-build --logger GitHubActions
+        fi
+    - name: Package
+      if: github.event_name != 'pull_request'
+      run: dotnet pack ${{ steps.slnx.outputs.file }} --configuration Release --no-build
+    - name: Publish CI Packages
+      if: github.event_name != 'pull_request' && github.actor != 'dependabot[bot]'
+      run: |
+        for package in $(find . -name "*.nupkg" | grep -v "minver" | grep -v "/EmptyFiles/"); do
+
+          # GitHub
+          if [ -n "${{ secrets.GITHUB_TOKEN }}" ]; then
+            echo "${0##*/}": Pushing $package to GitHub...
+            dotnet nuget push $package --source https://nuget.pkg.github.com/${{ inputs.org }}/index.json --api-key ${{ secrets.GITHUB_TOKEN }} --skip-duplicate
+          fi
+
+          # Feedz (remove once GitHub supports anonymous access)
+          if [ -n "${{ secrets.FEEDZ_KEY }}" ]; then
+            echo "${0##*/}": Pushing $package to Feedz...
+            dotnet nuget push $package --source https://f.feedz.io/${{ inputs.feedz-feed }}/nuget --api-key ${{ secrets.FEEDZ_KEY }} --skip-duplicate
+          fi
+
+        done
+    - name: Publish Release Packages
+      if: startsWith(github.ref, 'refs/tags/v')
+      run: |
+        for package in $(find . -name "*.nupkg" | grep -v "minver" | grep -v "/EmptyFiles/"); do
+          echo "${0##*/}": Pushing $package...
+          dotnet nuget push $package --source https://api.nuget.org/v3/index.json --api-key ${{ secrets.NUGET_KEY }} --skip-duplicate
+        done

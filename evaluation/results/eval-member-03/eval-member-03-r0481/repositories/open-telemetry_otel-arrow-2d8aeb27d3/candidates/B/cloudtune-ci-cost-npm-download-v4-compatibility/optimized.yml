@@ -1,0 +1,209 @@
+# Optimized by ci-cost (https://github.com/mariotavarez/ci-cost)
+# Applied 2 optimizations:
+# - [HIGH] Add cargo dependency cache to "bloat-multiarch" job
+# - [MEDIUM] 3 jobs clone the repo — consider artifact sharing
+# Estimated savings: ~9 min/run
+#
+name: Dataflow Engine Binary Size Tracking
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Run daily at 00:00 UTC
+    - cron: "0 0 * * *"
+  push:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - 'proto/**'
+      - '.github/workflows/dataflow-engine-binary-size.yml'
+
+# serialize runs so two merges landing close together do not race on the
+# push to the benchmarks branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-multiarch:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: linux-amd64
+            runner: ubuntu-24.04
+            docker-platform: linux/amd64
+            rustflags: "-C target-cpu=x86-64 -C strip=symbols"
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            docker-platform: linux/arm64
+            rustflags: "-C target-cpu=generic -C strip=symbols"
+    runs-on: ${{ matrix.platform.runner }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build dataflow_engine for ${{ matrix.platform.name }}
+        run: |
+          git submodule init
+          git submodule update
+          cd rust/otap-dataflow
+          docker buildx build \
+            --platform ${{ matrix.platform.docker-platform }} \
+            --build-context otel-arrow=../../ \
+            --build-arg RUSTFLAGS="${{ matrix.platform.rustflags }}" \
+            -f Dockerfile \
+            -t df_engine:${{ matrix.platform.name }} \
+            --load \
+            .
+          cd ../..
+
+      - name: Get binary size and create report
+        run: |
+          cid=$(docker create df_engine:${{ matrix.platform.name }})
+          SIZE_MB=$(docker cp "$cid":/home/nonroot/df_engine - | wc -c | numfmt --to-unit=1048576 --format='%.2f')
+          docker container rm "$cid"
+          echo "Binary size for ${{ matrix.platform.name }}: $SIZE_MB MB"
+
+          mkdir -p size-reports
+          cat > size-reports/${{ matrix.platform.name }}.json << EOF
+          [
+            {
+              "name": "${{ matrix.platform.name }}-binary-size",
+              "unit": "MB",
+              "value": $SIZE_MB
+            }
+          ]
+          EOF
+
+      - name: Upload size report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: size-report-${{ matrix.platform.name }}
+          path: size-reports/${{ matrix.platform.name }}.json
+
+  bloat-multiarch:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: linux-amd64
+            runner: ubuntu-24.04
+            # target-cpu matches the docker build above, but without
+            # strip=symbols: cargo-bloat needs symbols to attribute crates
+            rustflags: "-C target-cpu=x86-64"
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            rustflags: "-C target-cpu=generic"
+    runs-on: ${{ matrix.platform.runner }}
+    env:
+      RUSTFLAGS: ${{ matrix.platform.rustflags }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+
+      # Keep specialized analysis caches restore-only so they do not compete
+      # with the required build caches published by Post-Merge Actions.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ./rust/otap-dataflow
+          cache-bin: false
+          save-if: false
+
+      - name: Install protobuf compiler
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install cargo-bloat
+        run: cargo install cargo-bloat --locked --version 0.12.1
+
+      - name: Measure .text size and top crate contributions
+        run: |
+          cd rust/otap-dataflow
+          cargo bloat --locked --release --bin df_engine --crates -n 10 \
+            --message-format json > "$RUNNER_TEMP/bloat.json"
+          cd ../..
+
+          mkdir -p size-reports
+          jq --arg platform "${{ matrix.platform.name }}" '
+            [{name: ($platform + "-text-size"), unit: "MB",
+              value: ((."text-section-size" / 1048576 * 100 | round) / 100)}]
+            + [.crates[] | {name: ($platform + "-crate-" + .name), unit: "MB",
+                value: ((.size / 1048576 * 100 | round) / 100)}]
+          ' "$RUNNER_TEMP/bloat.json" > size-reports/bloat-${{ matrix.platform.name }}.json
+
+          jq -r '.[] | "\(.name): \(.value) MB"' size-reports/bloat-${{ matrix.platform.name }}.json
+
+      - name: Upload bloat report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: size-report-bloat-${{ matrix.platform.name }}
+          path: size-reports/bloat-${{ matrix.platform.name }}.json
+
+  summary:
+    runs-on: ubuntu-26.04
+    needs: [build-multiarch, bloat-multiarch]
+    if: always()
+    permissions:
+      # contents permission to update benchmark contents in gh-pages branch
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download all size reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: size-report-*
+          merge-multiple: true
+          path: all-reports
+
+      - name: Consolidate and display results
+        run: |
+          # Merge all JSON files into a single array using jq
+          jq -s 'add' all-reports/*.json > consolidated-sizes.json
+
+          echo "## Dataflow Engine Binary Size"
+          echo "| Metric | Size |"
+          echo "|--------|------|"
+          jq -r '.[] | "| \(.name) | \(.value) MB |"' consolidated-sizes.json
+
+      - name: Update binary size benchmarks
+        # the table above still renders from whatever landed, but a partial
+        # matrix must not become a benchmark data point
+        if: >-
+          needs.build-multiarch.result == 'success' &&
+          needs.bloat-multiarch.result == 'success'
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          tool: "customSmallerIsBetter"
+          output-file-path: consolidated-sizes.json
+          gh-pages-branch: benchmarks
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          benchmark-data-dir-path: "docs/benchmarks/binary-size"
+          auto-push: ${{ github.event_name == 'schedule' || github.event_name == 'push' }}
+          comment-on-alert: true
+          alert-threshold: "110%"

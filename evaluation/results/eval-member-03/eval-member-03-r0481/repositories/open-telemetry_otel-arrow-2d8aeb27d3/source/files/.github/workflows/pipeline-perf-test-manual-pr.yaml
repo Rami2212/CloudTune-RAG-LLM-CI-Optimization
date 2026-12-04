@@ -1,0 +1,161 @@
+# Manual version of the pipeline perf test that can be triggered for a given PR.
+# This workflow writes to / expects to find a placeholder status on the PR ref since we aren't
+# able to directly insert a state into it from 'outside' of that context.
+name: Pipeline Performance Tests - Manual PR
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to run performance tests against"
+        required: true
+        type: number
+      suite_config:
+        description: "Path to benchmark suite config (relative to tools/pipeline_perf_test/)"
+        required: true
+        type: string
+        default: test_suites/integration/continuous/100klrps-docker.yaml
+
+# Cancel in-progress runs for the same PR if a new manual run is started
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  pipeline-perf-test:
+    runs-on: oracle-bare-metal-64cpu-1024gb-x86-64-ubuntu-24
+    steps:
+      # Route tool-created temp files to RUNNER_TEMP, which GitHub Actions empties
+      # at the start and end of every job. Required when running directly on the
+      # shared bare-metal host (no job-level container) per
+      # https://github.com/open-telemetry/community/blob/main/docs/how-to-use-bare-metal-runner.md
+      - name: Route temp files to RUNNER_TEMP
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: audit
+
+      - name: Disk usage diagnostics
+        run: |
+          echo "=== Overall disk usage ==="
+          df -h
+          echo ""
+          echo "=== Largest directories under / (top 20) ==="
+          sudo du -h --max-depth=3 / 2>/dev/null | sort -rh | head -20
+          echo ""
+          echo "=== Docker disk usage ==="
+          docker system df -v 2>/dev/null || echo "Docker not running or not available"
+          echo ""
+          echo "=== Docker images ==="
+          docker images --format 'table {{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>/dev/null || true
+          echo ""
+          echo "=== Docker volumes ==="
+          docker volume ls 2>/dev/null || true
+          echo ""
+          echo "=== Docker containers (all) ==="
+          docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Size}}\t{{.Status}}' 2>/dev/null || true
+          echo ""
+          echo "=== /home usage ==="
+          sudo du -h --max-depth=2 /home 2>/dev/null | sort -rh | head -20
+          echo ""
+          echo "=== /var usage ==="
+          sudo du -h --max-depth=2 /var 2>/dev/null | sort -rh | head -20
+          echo ""
+          echo "=== /tmp usage ==="
+          sudo du -h --max-depth=1 /tmp 2>/dev/null | sort -rh | head -10
+
+      # Check out the PR's merge commit so tests run against how it would integrate with the base branch.
+      # This works for PRs from the same repo or forks.
+      - name: Checkout PR merge ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/pull/${{ inputs.pr_number }}/merge
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Set up Python (non-OL8)
+        if: ${{ steps.detect_os.outputs.id != 'ol' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build dataflow_engine
+        run: |
+          git submodule init
+          git submodule update
+          cd rust/otap-dataflow
+          docker buildx build --load --build-context otel-arrow=../../ -f Dockerfile -t df_engine .
+          cd ../..
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --user --require-hashes -r tools/pipeline_perf_test/orchestrator/requirements.lock.txt
+          python -m pip install --user --require-hashes -r tools/pipeline_perf_test/load_generator/requirements.lock.txt
+
+      - name: Run pipeline performance test suite
+        run: |
+          cd tools/pipeline_perf_test
+          python orchestrator/run_orchestrator.py --config "${INPUTS_SUITE_CONFIG}"
+        env:
+          INPUTS_SUITE_CONFIG: ${{ inputs.suite_config }}
+
+      - name: Set PR status based on result
+        if: always()
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // Read PR number from workflow inputs
+            const prNumber = context.payload.inputs.pr_number;
+
+            // Get PR info
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber
+            });
+
+            const sha = pr.head.sha;
+
+            // Map job result to status state
+            const state = '{{ job.status }}' === 'success' ? 'success' : 'failure';
+
+            // Set commit status on PR
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha,
+              state,
+              context: 'perf-tests',
+              description: state === 'success'
+                ? 'Manual pipeline performance tests ran'
+                : 'Manual pipeline performance tests failed'
+            });
+
+      # Bare-metal host cleanup: remove only the Docker artifacts created by
+      # this job. Avoid broad commands (e.g. rm -rf /tmp/*) per the shared
+      # runner guidelines.
+      - name: Clean up Docker artifacts created by this job
+        if: always()
+        run: |
+          docker rmi -f df_engine 2>/dev/null || true
+          # Prune dangling (unused) build cache and images only.
+          docker builder prune -f 2>/dev/null || true
+          docker image prune -f 2>/dev/null || true

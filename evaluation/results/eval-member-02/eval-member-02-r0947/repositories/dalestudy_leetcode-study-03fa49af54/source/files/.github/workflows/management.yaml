@@ -1,0 +1,245 @@
+name: Management 🔧
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Action to perform"
+        required: true
+        type: choice
+        default: "approve-prs"
+        options:
+          - approve-prs
+          - merge-prs
+      week:
+        description: 'Week number to filter (optional, e.g., "1")'
+        required: false
+        type: string
+        default: ""
+      exclude_prs:
+        description: 'PR numbers to exclude (comma-separated, e.g., "1972,1973")'
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  approve-prs:
+    name: Approve Open PRs 👍
+    runs-on: ubuntu-latest
+    if: ${{ inputs.action == 'approve-prs' }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Approve PRs via GitHub App
+        id: approve
+        run: |
+          echo "👍 GitHub App을 통해 모든 Open PR 승인 중..."
+
+          # Parse exclude_prs input into JSON array
+          exclude_input="${{ inputs.exclude_prs }}"
+          if [ -z "$exclude_input" ]; then
+            excludes="[]"
+          else
+            # Convert "1972,1973" to [1972,1973]
+            excludes="[$(echo "$exclude_input" | sed 's/,/, /g')]"
+          fi
+
+          # Build request payload
+          week_input="${{ inputs.week }}"
+          if [ -z "$week_input" ]; then
+            payload="{\"repo_owner\": \"${{ github.repository_owner }}\", \"repo_name\": \"${{ github.event.repository.name }}\", \"excludes\": $excludes}"
+          else
+            payload="{\"repo_owner\": \"${{ github.repository_owner }}\", \"repo_name\": \"${{ github.event.repository.name }}\", \"week\": \"Week $week_input\", \"excludes\": $excludes}"
+          fi
+
+          echo "주차 필터: ${week_input:-전체}"
+          echo "제외할 PR: $excludes"
+
+          response=$(curl -s -X POST "https://github.dalestudy.com/approve-prs" \
+            -H "Content-Type: application/json" \
+            -d "$payload")
+
+          echo "response=$response" >> $GITHUB_OUTPUT
+          echo "$response" | jq '.'
+
+      - name: Summary
+        run: |
+          response='${{ steps.approve.outputs.response }}'
+
+          success=$(echo "$response" | jq -r '.success // false')
+          total=$(echo "$response" | jq -r '.total_open_prs // 0')
+          week_filter=$(echo "$response" | jq -r '.week_filter // null')
+          week_matched=$(echo "$response" | jq -r '.week_matched // 0')
+          week_mismatched=$(echo "$response" | jq -r '.week_mismatched // 0')
+          solving_excluded=$(echo "$response" | jq -r '.solving_excluded // 0')
+          processed=$(echo "$response" | jq -r '.processed // 0')
+          approved=$(echo "$response" | jq -r '.approved // 0')
+          skipped=$(echo "$response" | jq -r '.skipped // 0')
+
+          echo "## 👍 PR 승인 완료" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ "$success" = "true" ]; then
+            echo "✅ **성공적으로 완료되었습니다**" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "❌ **오류가 발생했습니다**" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ "$week_filter" != "null" ]; then
+            echo "- 🗓️  주차 필터: **$week_filter**" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "- 📋 전체 Open PR: **$total**개" >> $GITHUB_STEP_SUMMARY
+          if [ "$week_filter" != "null" ]; then
+            echo "- ✅ $week_filter 매칭: **$week_matched**개" >> $GITHUB_STEP_SUMMARY
+            echo "- ❌ Week 불일치: **$week_mismatched**개" >> $GITHUB_STEP_SUMMARY
+            echo "- 🔄 Solving 상태 제외: **$solving_excluded**개" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "- 🔍 검사한 PR: **$processed**개" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ 승인한 PR: **$approved**개" >> $GITHUB_STEP_SUMMARY
+          echo "- ⏭️  건너뛴 PR: **$skipped**개" >> $GITHUB_STEP_SUMMARY
+
+          # Show detailed results if available
+          result_count=$(echo "$response" | jq -r '.results | length')
+          if [ "$result_count" -gt 0 ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### 📝 상세 결과" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+
+            echo "$response" | jq -c '.results[]' | while read -r item; do
+              pr=$(echo "$item" | jq -r '.pr')
+              title=$(echo "$item" | jq -r '.title')
+              skipped=$(echo "$item" | jq -r '.skipped // false')
+              approved=$(echo "$item" | jq -r '.approved // false')
+              reason=$(echo "$item" | jq -r '.reason // ""')
+              error=$(echo "$item" | jq -r '.error // ""')
+
+              if [ "$skipped" = "true" ]; then
+                echo "- PR #$pr [$title]: ⏭️ skipped ($reason)" >> $GITHUB_STEP_SUMMARY
+              elif [ "$approved" = "true" ]; then
+                echo "- PR #$pr [$title]: ✅ approved" >> $GITHUB_STEP_SUMMARY
+              else
+                echo "- PR #$pr [$title]: ❌ failed (${error:-unknown})" >> $GITHUB_STEP_SUMMARY
+              fi
+            done
+          fi
+
+          failed=$(echo "$response" | jq '[.results[]? | select(.skipped != true and .approved != true)] | length')
+          if [ "$success" != "true" ] || [ "$failed" -gt 0 ]; then
+            echo "::error::승인 실패 ${failed}건 (success=$success)"
+            exit 1
+          fi
+
+  merge-prs:
+    name: Merge Open PRs 🚀
+    runs-on: ubuntu-latest
+    if: ${{ inputs.action == 'merge-prs' }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Merge PRs via GitHub App
+        id: merge
+        run: |
+          echo "🚀 GitHub App을 통해 모든 승인된 PR 머지 중..."
+
+          # Parse exclude_prs input into JSON array
+          exclude_input="${{ inputs.exclude_prs }}"
+          if [ -z "$exclude_input" ]; then
+            excludes="[]"
+          else
+            # Convert "1972,1973" to [1972,1973]
+            excludes="[$(echo "$exclude_input" | sed 's/,/, /g')]"
+          fi
+
+          # Build request payload
+          week_input="${{ inputs.week }}"
+          merge_method="squash"
+
+          if [ -z "$week_input" ]; then
+            payload="{\"repo_owner\": \"${{ github.repository_owner }}\", \"repo_name\": \"${{ github.event.repository.name }}\", \"merge_method\": \"$merge_method\", \"excludes\": $excludes}"
+          else
+            payload="{\"repo_owner\": \"${{ github.repository_owner }}\", \"repo_name\": \"${{ github.event.repository.name }}\", \"merge_method\": \"$merge_method\", \"week\": \"Week $week_input\", \"excludes\": $excludes}"
+          fi
+
+          echo "머지 방식: $merge_method"
+          echo "주차 필터: ${week_input:-전체}"
+          echo "제외할 PR: $excludes"
+
+          response=$(curl -s -X POST "https://github.dalestudy.com/merge-prs" \
+            -H "Content-Type: application/json" \
+            -d "$payload")
+
+          echo "response=$response" >> $GITHUB_OUTPUT
+          echo "$response" | jq '.'
+
+      - name: Summary
+        run: |
+          response='${{ steps.merge.outputs.response }}'
+
+          success=$(echo "$response" | jq -r '.success // false')
+          total=$(echo "$response" | jq -r '.total_open_prs // 0')
+          week_filter=$(echo "$response" | jq -r '.week_filter // null')
+          week_matched=$(echo "$response" | jq -r '.week_matched // 0')
+          week_mismatched=$(echo "$response" | jq -r '.week_mismatched // 0')
+          solving_excluded=$(echo "$response" | jq -r '.solving_excluded // 0')
+          processed=$(echo "$response" | jq -r '.processed // 0')
+          merged=$(echo "$response" | jq -r '.merged // 0')
+          skipped=$(echo "$response" | jq -r '.skipped // 0')
+          merge_method=$(echo "$response" | jq -r '.merge_method // "unknown"')
+
+          echo "## 🚀 PR 머지 완료" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ "$success" = "true" ]; then
+            echo "✅ **성공적으로 완료되었습니다**" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "❌ **오류가 발생했습니다**" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- 🔧 머지 방식: **$merge_method**" >> $GITHUB_STEP_SUMMARY
+          if [ "$week_filter" != "null" ]; then
+            echo "- 🗓️  주차 필터: **$week_filter**" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "- 📋 전체 Open PR: **$total**개" >> $GITHUB_STEP_SUMMARY
+          if [ "$week_filter" != "null" ]; then
+            echo "- ✅ $week_filter 매칭: **$week_matched**개" >> $GITHUB_STEP_SUMMARY
+            echo "- ❌ Week 불일치: **$week_mismatched**개" >> $GITHUB_STEP_SUMMARY
+            echo "- 🔄 Solving 상태 제외: **$solving_excluded**개" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "- 🔍 검사한 PR: **$processed**개" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ 머지한 PR: **$merged**개" >> $GITHUB_STEP_SUMMARY
+          echo "- ⏭️  건너뛴 PR: **$skipped**개" >> $GITHUB_STEP_SUMMARY
+
+          # Show detailed results if available
+          result_count=$(echo "$response" | jq -r '.results | length')
+          if [ "$result_count" -gt 0 ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### 📝 상세 결과" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+
+            echo "$response" | jq -c '.results[]' | while read -r item; do
+              pr=$(echo "$item" | jq -r '.pr')
+              title=$(echo "$item" | jq -r '.title')
+              skipped=$(echo "$item" | jq -r '.skipped // false')
+              merged=$(echo "$item" | jq -r '.merged // false')
+              reason=$(echo "$item" | jq -r '.reason // ""')
+              error=$(echo "$item" | jq -r '.error // ""')
+
+              if [ "$skipped" = "true" ]; then
+                echo "- PR #$pr [$title]: ⏭️ skipped ($reason)" >> $GITHUB_STEP_SUMMARY
+              elif [ "$merged" = "true" ]; then
+                echo "- PR #$pr [$title]: ✅ merged" >> $GITHUB_STEP_SUMMARY
+              else
+                echo "- PR #$pr [$title]: ❌ failed (${error:-unknown})" >> $GITHUB_STEP_SUMMARY
+              fi
+            done
+          fi
+
+          failed=$(echo "$response" | jq '[.results[]? | select(.skipped != true and .merged != true)] | length')
+          if [ "$success" != "true" ] || [ "$failed" -gt 0 ]; then
+            echo "::error::머지 실패 ${failed}건 (success=$success)"
+            exit 1
+          fi

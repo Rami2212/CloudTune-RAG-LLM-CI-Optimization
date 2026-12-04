@@ -1,0 +1,245 @@
+# Optimized by ci-cost (https://github.com/mariotavarez/ci-cost)
+# Applied 3 optimizations:
+# - [MEDIUM] Add concurrency group to "kind-e2e.yaml"
+# - [LOW] Explicitly set fail-fast for large matrix job "test" (378 combinations)
+# - [LOW] Use shallow clone in "test" job
+# Estimated savings: ~4 min/run
+#
+name: e2e
+
+on:
+  pull_request:
+    branches: [ 'main', 'release-*' ]
+
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # go-containerregistry treats '*.localhost' hostnames as insecure (plain HTTP),
+  # which lets both `ko` and our own tag-to-digest resolution logic work against
+  # the local registry without TLS.
+  CLUSTER_DOMAIN: c${{ github.run_id }}.local
+  REGISTRY_NAME: registry.localhost
+  REGISTRY_PORT: 5000
+  KO_DOCKER_REPO: registry.localhost:5000/knative
+  GOTESTSUM_VERSION: 1.12.0
+  KO_FLAGS: --platform=linux/amd64
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: setup-go
+      uses: knative/actions/setup-go@main
+
+    - name: Setup Cache Directories
+      run: |
+        mkdir -p ~/artifacts/build
+        mkdir -p ~/artifacts/registry
+
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/go-build
+           ~/go/pkg/mod
+        key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
+        restore-keys: |
+          ${{ runner.os }}-go-
+
+    # Install the latest release of ko
+    - name: Install ko
+      uses: ko-build/setup-ko@61b4d1d396f5b2e7d6bb6fefdce3dc38d1a13445 # v0.10
+
+    - name: Setup Registry
+      run: |
+        docker run -d --restart=always \
+          -p $REGISTRY_PORT:$REGISTRY_PORT \
+          -v ~/artifacts/registry:/var/lib/registry \
+          --name $REGISTRY_NAME registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
+
+        # Make the $REGISTRY_NAME -> 127.0.0.1, to tell `ko` to publish to
+        # local reigstry, even when pushing $REGISTRY_NAME:$REGISTRY_PORT/some/image
+        sudo echo "127.0.0.1 $REGISTRY_NAME" | sudo tee -a /etc/hosts
+
+    - name: Build Knative
+      run: |
+        export YAML_OUTPUT_DIR=$HOME/artifacts/build
+        ./hack/generate-yamls.sh "$GITHUB_WORKSPACE" "$(mktemp)" $YAML_OUTPUT_DIR/env
+
+    - name: Build Test Images
+      run: |
+        ./test/upload-test-images.sh
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: artifacts
+        path: ~/artifacts
+        retention-days: 1
+
+  test:
+    name: test
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # Keep running if one leg fails.
+      matrix:
+        k8s-version:
+        - v1.35.x
+        - v1.36.x
+
+        ingress:
+        - kourier
+        - kourier-tls
+        - istio
+        - istio-tls
+        # Disabled due to flakiness: https://github.com/knative/serving/issues/14637
+        # - istio-ambient
+        - contour
+        - gateway_istio
+        - gateway_contour
+
+        test-suite:
+        - runtime
+        - api
+        - e2e
+
+        include:
+        - ingress: gateway_istio
+          ingress-class: gateway-api
+          test-flags: -enable-alpha -enable-beta
+          namespace-resources: httproute
+
+        - ingress: gateway_contour
+          ingress-class: gateway-api
+          gateway-api-implementation: contour
+          test-flags: -enable-alpha -enable-beta
+          namespace-resources: httproute
+
+        - ingress: contour
+          namespace-resources: httpproxy
+
+        - ingress: istio
+          namespace-resources: virtualservices
+
+        - ingress: istio-tls
+          ingress-class: istio
+          namespace-resources: virtualservices
+          enable-tls: 1
+
+        # Disabled due to flakiness: https://github.com/knative/serving/issues/14637
+        # - ingress: istio-ambient
+        #   namespace-resources: virtualservices
+        #   ingress-class: istio
+        #   ambient: 1
+
+        - ingress: kourier-tls
+          ingress-class: kourier
+          enable-tls: 1
+
+        - test-suite: runtime
+          test-path: ./test/conformance/runtime/...
+
+        - test-suite: api
+          test-path: ./test/conformance/api/...
+
+        - test-suite: e2e
+          test-path: ./test/e2e
+
+    env:
+      KIND: 1
+      INGRESS_CLASS: ${{ matrix.ingress-class || matrix.ingress }}.ingress.networking.knative.dev
+      GATEWAY_API_IMPLEMENTATION: ${{ matrix.gateway-api-implementation }}
+      ENABLE_TLS: ${{ matrix.enable-tls || 0 }}
+      # Disabled due to flakiness: https://github.com/knative/serving/issues/14637
+      # AMBIENT: ${{ matrix.ambient || 0 }}
+
+    steps:
+    - name: setup-go
+      uses: knative/actions/setup-go@main
+
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/go-build
+           ~/go/pkg/mod
+        key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
+        restore-keys: |
+          ${{ runner.os }}-go-
+
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: artifacts
+        path: ~/artifacts
+
+    - name: setup kind
+      uses: chainguard-dev/actions/setup-kind@bbb428f1a42b0388ce210392be3bc4d993b05347 # main
+      with:
+        k8s-version: ${{ matrix.k8s-version }}
+        kind-worker-count: 4
+        cluster-suffix: c${{ github.run_id }}.local
+        registry-authority: registry.localhost:5000
+        registry-volume: /home/runner/artifacts/registry
+
+    - name: Install Dependencies
+      run: |
+        echo "::group:: install gotestsum ${GOTESTSUM_VERSION}"
+        curl -L https://github.com/gotestyourself/gotestsum/releases/download/v${GOTESTSUM_VERSION}/gotestsum_${GOTESTSUM_VERSION}_linux_amd64.tar.gz | tar xzf - gotestsum
+        chmod +x ./gotestsum
+        sudo mv gotestsum /usr/local/bin
+        echo "::endgroup::"
+
+    - name: Install Serving & Ingress
+      env:
+        # The kind-diag step below already collects diagnostics on failure.
+        SKIP_DUMP_ON_FAILURE: "1"
+      run: |
+        # Remove chaosduck since we don't use it and it'll skip the build
+        rm ./test/config/chaosduck/chaosduck.yaml
+
+        source ./test/e2e-common.sh
+
+        export INSTALL_CUSTOM_YAMLS=$HOME/artifacts/build/env
+        knative_setup
+
+        # Run the tests tagged as e2e on the KinD cluster.
+        echo "SYSTEM_NAMESPACE=$SYSTEM_NAMESPACE" >> $GITHUB_ENV
+        echo "GATEWAY_OVERRIDE=$GATEWAY_OVERRIDE" >> $GITHUB_ENV
+        echo "GATEWAY_NAMESPACE_OVERRIDE=$GATEWAY_NAMESPACE_OVERRIDE" >> $GITHUB_ENV
+        echo "CA_CERT=$CA_CERT" >> $GITHUB_ENV
+        echo "SERVER_NAME=$SERVER_NAME" >> $GITHUB_ENV
+
+    - name: Test ${{ matrix.test-suite }}
+      run: |
+        gotestsum --format testname -- \
+          -race -count=1 -parallel=1 -tags=e2e \
+          -timeout=35m \
+          ${{ matrix.test-path }} \
+          -skip-cleanup-on-fail \
+          -disable-logstream \
+          -enable-alpha -enable-beta \
+          --ingress-class=${{ matrix.ingress-class || matrix.ingress }}.ingress.networking.knative.dev \
+          ${{ matrix.test-flags }}
+
+    - uses: chainguard-dev/actions/kind-diag@d496b2ab65497cac13d77ccd5038b8aae7e8c43b # v1.8.2
+      # Only upload logs on failure.
+      if: ${{ failure() }}
+      with:
+        cluster-resources: nodes,namespaces,crds
+        namespace-resources: configmaps,pods,svc,ksvc,route,configuration,revision,king,${{ matrix.namespace-resources || '' }}
+        artifact-name: logs-${{ matrix.k8s-version}}-${{ matrix.ingress }}-${{ matrix.test-suite }}

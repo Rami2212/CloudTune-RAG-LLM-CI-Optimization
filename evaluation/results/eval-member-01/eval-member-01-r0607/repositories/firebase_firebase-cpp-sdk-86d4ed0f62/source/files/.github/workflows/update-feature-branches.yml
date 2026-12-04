@@ -1,0 +1,154 @@
+name: Update Feature Branches
+on:
+  workflow_dispatch:
+    inputs:
+      branch_patterns:
+        description: 'Space-separated list of feature branch patterns'
+        default: 'feature_branch/*'
+        required: true
+      main_branch:
+        description: 'Main branch to merge'
+        default: 'main'
+        required: true
+  schedule:
+    - cron: "0 16 * * 1"  # Mondays, 4pm UTC = 9am PST / 10am PDT
+
+permissions:
+  contents: read
+
+env:
+  defaultBranchPattern: "feature_branch/*"
+  defaultMainBranch: "main"
+  triggerTestsLabel: "tests-requested: quick"
+  branchPrefix: "workflow/auto-merge-feature-branch-"
+
+
+jobs:
+  list_feature_branches:
+    name: list-feature-branches
+    runs-on: ubuntu-22.04
+    outputs:
+      branch_list: ${{ steps.get-branches.outputs.branch_list }}
+    steps:
+      - name: Check out repo (if needed)
+        if: ${{ github.event.inputs.branch_list == '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          persist-credentials: true # zizmor: ignore[artipacked]
+
+      - name: Get list of feature branches
+        id: get-branches
+        run: |
+            branch_pattern='origin/${{ env.defaultBranchPattern }}'
+            if [[ -n "${GITHUB_EVENT_INPUTS_BRANCH_PATTERNS}" ]]; then
+              branch_pattern=origin/$(echo "${GITHUB_EVENT_INPUTS_BRANCH_PATTERNS}" | sed 's| | origin/|g')
+            fi
+            git remote update
+            echo "Branch pattern: ${branch_pattern}"
+            branch_list=$(git branch --list --all "${branch_pattern}")
+            if [[ -n ${branch_list} ]]; then
+              # If there's at least one entry, process the list.
+              echo "Remote branch list: ${branch_list}"
+              # Remove remotes/origin/ from each branch.
+              branch_list=$(echo ${branch_list} | sed 's| remotes/origin/| |g' | sed 's|^remotes/origin/||')
+              # Change spaces to commas.
+              branch_list=$(echo ${branch_list} | sed 's/ /,/g')
+              # Add quotes around each branch name.
+              branch_list='"'$(echo ${branch_list} | sed 's/,/","/g')'"'
+            fi
+            echo "::warning ::Branch list: [${branch_list}]"
+            echo "branch_list=[${branch_list}]" >> $GITHUB_OUTPUT
+        env:
+          GITHUB_EVENT_INPUTS_BRANCH_PATTERNS: ${{ github.event.inputs.branch_patterns }}
+
+  create_merge_prs:
+    name: create-merge-pr-${{ matrix.branch_name }}
+    needs: [ list_feature_branches ]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    if: ${{ needs.list_feature_branches.outputs.branch_list != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        branch_name: ${{ fromJson(needs.list_feature_branches.outputs.branch_list) }}
+    steps:
+      - name: Get token for firebase-workflow-trigger
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # ratchet:actions/create-github-app-token@v3
+        id: generate-token
+        with:
+          client-id: ${{ secrets.WORKFLOW_TRIGGER_CLIENT_ID }}
+          private-key: ${{ secrets.WORKFLOW_TRIGGER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Setup python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # ratchet:actions/setup-python@v7
+        with:
+          python-version: 3.9
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          persist-credentials: true # zizmor: ignore[artipacked]
+          ref: ${{ matrix.branch_name }}
+          fetch-depth: 0
+          submodules: false
+
+      - name: Install prerequisites
+        run: |
+          python scripts/gha/install_prereqs_desktop.py
+          python -m pip install requests
+
+      - name: Name new branch
+        run: |
+          date_str=$(date "+%Y%m%d-%H%M%S")
+          echo "NEW_BRANCH=${{env.branchPrefix}}${{github.run_number}}-${date_str}" >> $GITHUB_ENV
+
+      - name: Create merge PR
+        id: create-pr
+        run: |
+            git config user.email "firebase-workflow-trigger-bot@google.com"
+            git config user.name "firebase-workflow-trigger-bot"
+            git config core.commentChar "%"  # so we can use # in git commit messages
+
+            main_branch='${{ env.defaultMainBranch }}'
+            if [[ -n "${GITHUB_EVENT_INPUTS_MAIN_BRANCH}" ]]; then
+              main_branch="${GITHUB_EVENT_INPUTS_MAIN_BRANCH}"
+            fi
+            # Attempt a merge, then check if any files changed.
+            git merge --no-commit --no-ff "origin/${main_branch}" || true
+            if git diff --quiet ${MATRIX_BRANCH_NAME}; then
+              # No merge necessary.
+              echo "::warning ::No merge needed for ${MATRIX_BRANCH_NAME}, won't create pull request."
+              echo "created_pr_number=0" >> $GITHUB_OUTPUT
+              exit 0
+            fi
+
+            # Undo the actual merge. Let the PR creation handle it.
+            git merge --abort
+
+            date_str=$(date "+%b %d, %Y")
+
+            pr_title="Automatic merge of ${main_branch} into ${MATRIX_BRANCH_NAME} - ${date_str}"
+            pr_body="Automatic merge of ${main_branch} into ${MATRIX_BRANCH_NAME}.
+
+            > Created on ${date_str} by [${GITHUB_WORKFLOW} workflow]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
+            "
+            git checkout main
+            git checkout -b "${NEW_BRANCH}"
+            git push --set-upstream origin "${NEW_BRANCH}"
+            pr_number=$(python scripts/gha/create_pull_request.py --token ${STEPS_GENERATE_TOKEN_OUTPUTS_TOKEN} --base "${MATRIX_BRANCH_NAME}" --head "${NEW_BRANCH}" --title "${pr_title}" --body "${pr_body}")
+            echo "created_pr_number=${pr_number}" >> $GITHUB_OUTPUT
+        env:
+          GITHUB_EVENT_INPUTS_MAIN_BRANCH: ${{ github.event.inputs.main_branch }}
+          MATRIX_BRANCH_NAME: ${{ matrix.branch_name }}
+          STEPS_GENERATE_TOKEN_OUTPUTS_TOKEN: ${{ steps.generate-token.outputs.token }}
+
+      - name: Set test trigger label.
+        if: ${{ steps.create-pr.outputs.created_pr_number }}
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          PR_NUMBER: ${{ steps.create-pr.outputs.created_pr_number }}
+          LABEL: ${{ env.triggerTestsLabel }}
+        run: |
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" -f "labels[]=${LABEL}"

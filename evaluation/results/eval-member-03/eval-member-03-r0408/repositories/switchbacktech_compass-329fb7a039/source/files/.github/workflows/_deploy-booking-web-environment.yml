@@ -1,0 +1,122 @@
+name: Deploy booking-web to environment
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag being deployed, such as v1.2.3'
+        required: true
+        type: string
+      environment:
+        description: 'GitHub Environment to deploy to (staging-cloud or production)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy booking-web ${{ inputs.tag }} to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: deploy-booking-web-${{ inputs.environment }}
+      cancel-in-progress: false
+      queue: max
+
+    steps:
+      - name: Derive image version
+        id: version
+        run: |
+          IMAGE_VERSION="${{ inputs.tag }}"
+          IMAGE_VERSION="${IMAGE_VERSION#v}"
+          echo "image_version=${IMAGE_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Check out deploy overlay from workflow ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          sparse-checkout: |
+            self-host
+            apps/booking-web/Dockerfile
+          path: deploy-overlay
+
+      - name: Use booking-web Dockerfile from workflow ref
+        run: cp deploy-overlay/apps/booking-web/Dockerfile apps/booking-web/Dockerfile
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push environment-specific booking-web image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: apps/booking-web/Dockerfile
+          push: true
+          build-args: |
+            API_BASEURL=${{ vars.BACKEND_API_URL }}
+            NODE_ENV=${{ inputs.environment == 'production' && 'production' || 'staging' }}
+            POSTHOG_KEY=${{ (inputs.environment == 'production' || inputs.environment == 'staging-cloud') && vars.POSTHOG_KEY || '' }}
+            POSTHOG_HOST=${{ (inputs.environment == 'production' || inputs.environment == 'staging-cloud') && vars.POSTHOG_HOST || '' }}
+            BUILD_VERSION=${{ steps.version.outputs.image_version }}
+          tags: switchbacktech/compass-booking-web:${{ inputs.environment }}-${{ steps.version.outputs.image_version }}
+
+      - name: Deploy booking-web to ${{ inputs.environment }}
+        env:
+          BACKEND_API_URL: ${{ vars.BACKEND_API_URL }}
+          BOOKING_WEB_IMAGE: switchbacktech/compass-booking-web:${{ inputs.environment }}-${{ steps.version.outputs.image_version }}
+          BOOKING_WEB_PORT: ${{ vars.BOOKING_WEB_PORT }}
+          COMPOSE_GIT_REF: ${{ vars.COMPOSE_GIT_REF }}
+          COMPOSE_PROFILES: ${{ vars.COMPOSE_PROFILES }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          SSH_HOST: ${{ vars.SSH_HOST }}
+          SSH_USER: ${{ vars.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          echo "Deploying booking-web ${RELEASE_TAG} to ${{ inputs.environment }}"
+          BOOKING_WEB_PORT="${BOOKING_WEB_PORT:-9082}"
+          mkdir -p ~/.ssh
+          echo "$SSH_PRIVATE_KEY" > ~/.ssh/staging_key
+          chmod 600 ~/.ssh/staging_key
+          ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts
+
+          if ! ssh -i ~/.ssh/staging_key "$SSH_USER@$SSH_HOST" 'test -f ~/compass/compass.yaml'; then
+            echo "Missing ~/compass/compass.yaml on the host. Run a full calendar deploy first." >&2
+            exit 1
+          fi
+
+          ssh -i ~/.ssh/staging_key "$SSH_USER@$SSH_HOST" 'cat ~/compass/compass.yaml' \
+            > /tmp/compass.yaml.before
+          python3 .github/scripts/deploy-patch-booking-web-yaml.py \
+            --image "$BOOKING_WEB_IMAGE" \
+            --port "$BOOKING_WEB_PORT" \
+            /tmp/compass.yaml.before \
+            > /tmp/compass.yaml.patched
+          scp -i ~/.ssh/staging_key /tmp/compass.yaml.patched \
+            "$SSH_USER@$SSH_HOST:~/compass/compass.yaml.$$"
+          ssh -i ~/.ssh/staging_key "$SSH_USER@$SSH_HOST" \
+            "mv ~/compass/compass.yaml.$$ ~/compass/compass.yaml && chmod 644 ~/compass/compass.yaml"
+
+          ORCHESTRATION_DIR="$GITHUB_WORKSPACE/deploy-overlay/self-host"
+          scp -i ~/.ssh/staging_key "$ORCHESTRATION_DIR/compose.yaml" "$SSH_USER@$SSH_HOST:~/compass/compose.yaml"
+          scp -i ~/.ssh/staging_key "$ORCHESTRATION_DIR/compose.selfhosted.yaml" "$SSH_USER@$SSH_HOST:~/compass/compose.selfhosted.yaml"
+          scp -i ~/.ssh/staging_key "$ORCHESTRATION_DIR/config.sh" "$SSH_USER@$SSH_HOST:~/compass/config.sh.$$"
+          ssh -i ~/.ssh/staging_key "$SSH_USER@$SSH_HOST" "mv ~/compass/config.sh.$$ ~/compass/config.sh"
+          scp -i ~/.ssh/staging_key "$ORCHESTRATION_DIR/compass" "$SSH_USER@$SSH_HOST:~/compass/compass.$$"
+          ssh -i ~/.ssh/staging_key "$SSH_USER@$SSH_HOST" "chmod +x ~/compass/compass.$$ && mv ~/compass/compass.$$ ~/compass/compass"
+
+          DEPLOY_PROFILES="${COMPOSE_PROFILES:+${COMPOSE_PROFILES},}booking,sync"
+          ssh -i ~/.ssh/staging_key "$SSH_USER@$SSH_HOST" \
+            "cd ~/compass && COMPOSE_PROFILES='${DEPLOY_PROFILES}' ./compass update-booking-web"

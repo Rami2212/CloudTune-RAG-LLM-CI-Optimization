@@ -1,0 +1,204 @@
+name: Bug Solver
+on:
+  issues:
+    types:
+      - labeled
+jobs:
+  bug_solver:
+    if: github.event.label.name == 'solve-bug'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v2
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Domain Parser
+        run: python -m pip install -r dev/scripts/requirements-issue-domain.txt
+      - name: Extract Domain
+        run: |
+          domain=$(python dev/scripts/issue_domain.py "$GITHUB_EVENT_PATH" "Domain atau lain")
+          echo "DOMAIN=$domain" >> "$GITHUB_ENV"
+          echo "Domain extracted: $domain"
+      - name: Close Issue
+        uses: peter-evans/close-issue@v3
+        with:
+          issue-number: ${{ github.event.issue.number }}
+          comment: Terima kasih atas kontribusi Anda, permintaan koreksi domain Anda akan segera diterapkan.
+      - name: Remove Domain
+        run: |
+          sed "/$DOMAIN/d" releases/hosts > releases/hosts.tmp
+          mv releases/hosts.tmp releases/hosts
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl unzip wget jq python3-pip git
+
+          # Semua instalasi tool bersifat opsional, skip jika gagal
+          set +e
+
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH 2>/dev/null
+          export PATH="$PATH:$(go env GOPATH)/bin" 2>/dev/null
+
+          echo "=== Installing Findomain ==="
+          (curl -sLO https://github.com/findomain/findomain/releases/latest/download/findomain-linux.zip && \
+            unzip -o findomain-linux.zip && chmod +x findomain && sudo mv findomain /usr/bin/findomain) 2>&1 || echo "[SKIP] Findomain install failed"
+
+          echo "=== Installing Subfinder ==="
+          go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest 2>&1 || echo "[SKIP] Subfinder install failed"
+
+          echo "=== Installing Amass ==="
+          go install -v github.com/owasp-amass/amass/v4/cmd/amass@latest 2>&1 || echo "[SKIP] Amass install failed"
+
+          echo "=== Installing dnssearch ==="
+          go install -v github.com/evilsocket/dnssearch@latest 2>&1 || echo "[SKIP] dnssearch install failed"
+
+          echo "=== Installing Sublist3r ==="
+          pip install sublist3r 2>&1 || echo "[SKIP] Sublist3r install failed"
+
+          echo "=== Installing Knock ==="
+          pip install knockpy 2>&1 || echo "[SKIP] Knock install failed"
+
+          echo "=== Installing DNSRecon ==="
+          pip install dnsrecon 2>&1 || echo "[SKIP] DNSRecon install failed"
+
+          echo "=== Installing SubBrute ==="
+          git clone --depth 1 https://github.com/TheRook/subbrute.git /opt/subbrute 2>&1 || echo "[SKIP] SubBrute clone failed"
+
+          echo "=== Installing Sudomy ==="
+          git clone --depth 1 https://github.com/Screetsec/Sudomy.git /opt/sudomy 2>&1 || echo "[SKIP] Sudomy clone failed"
+
+          set -e
+          wget https://raw.githubusercontent.com/bebasid/bebasid/master/dev/scripts/scan.py || cp dev/scripts/scan.py .
+          echo "INSTALLATION DONE - ALL SET"
+      - name: Run Subdomain Enumeration
+        run: |
+          # Jangan exit jika ada tool yang gagal, lanjut ke tool berikutnya
+          set +e
+
+          mkdir -p results
+          escaped_domain=$(echo "$DOMAIN" | sed 's/\./\\./g')
+
+          echo "=== [1/9] Findomain ==="
+          timeout 300 findomain -t "$DOMAIN" -u results/findomain.txt 2>/dev/null && \
+            echo "Findomain: $(wc -l < results/findomain.txt) subdomains" || echo "[SKIP] Findomain"
+
+          echo "=== [2/9] Subfinder ==="
+          timeout 300 subfinder -d "$DOMAIN" -silent -o results/subfinder.txt 2>/dev/null && \
+            echo "Subfinder: $(wc -l < results/subfinder.txt) subdomains" || echo "[SKIP] Subfinder"
+
+          echo "=== [3/9] Amass (passive) ==="
+          timeout 600 amass enum -passive -d "$DOMAIN" -o results/amass.txt 2>/dev/null && \
+            echo "Amass: $(wc -l < results/amass.txt) subdomains" || echo "[SKIP] Amass"
+
+          echo "=== [4/9] Sublist3r ==="
+          timeout 300 sublist3r -d "$DOMAIN" -o results/sublist3r.txt 2>/dev/null && \
+            echo "Sublist3r: $(wc -l < results/sublist3r.txt) subdomains" || echo "[SKIP] Sublist3r"
+
+          echo "=== [5/9] Knock ==="
+          timeout 300 knockpy "$DOMAIN" 2>/dev/null | \
+            grep -oE "[a-zA-Z0-9._-]+\\.${escaped_domain}" | sort -u > results/knock.txt || true
+          [ -s results/knock.txt ] && echo "Knock: $(wc -l < results/knock.txt) subdomains" || echo "[SKIP] Knock"
+
+          echo "=== [6/9] DNSRecon ==="
+          timeout 300 dnsrecon -d "$DOMAIN" -t std 2>/dev/null | \
+            grep -oE "[a-zA-Z0-9._-]+\\.${escaped_domain}" | sort -u > results/dnsrecon.txt || true
+          [ -s results/dnsrecon.txt ] && echo "DNSRecon: $(wc -l < results/dnsrecon.txt) subdomains" || echo "[SKIP] DNSRecon"
+
+          echo "=== [7/9] SubBrute ==="
+          if [ -f /opt/subbrute/subbrute.py ]; then
+            timeout 600 python3 /opt/subbrute/subbrute.py "$DOMAIN" > results/subbrute.txt 2>/dev/null || true
+            [ -s results/subbrute.txt ] && echo "SubBrute: $(wc -l < results/subbrute.txt) subdomains" || echo "[SKIP] SubBrute"
+          else
+            echo "[SKIP] SubBrute not installed"
+          fi
+
+          echo "=== [8/9] dnssearch ==="
+          timeout 300 dnssearch -domain "$DOMAIN" 2>/dev/null | \
+            grep -oE "[a-zA-Z0-9._-]+\\.${escaped_domain}" | sort -u > results/dnssearch.txt || true
+          [ -s results/dnssearch.txt ] && echo "dnssearch: $(wc -l < results/dnssearch.txt) subdomains" || echo "[SKIP] dnssearch"
+
+          echo "=== [9/9] Sudomy ==="
+          if [ -f /opt/sudomy/sudomy ]; then
+            timeout 600 bash /opt/sudomy/sudomy -d "$DOMAIN" 2>/dev/null || true
+            find . -path "*/output/*" -name "subdomain.txt" -exec cat {} \; > results/sudomy.txt 2>/dev/null || true
+            [ -s results/sudomy.txt ] && echo "Sudomy: $(wc -l < results/sudomy.txt) subdomains" || echo "[SKIP] Sudomy"
+          else
+            echo "[SKIP] Sudomy not installed"
+          fi
+
+          # Kembali ke mode strict untuk merge
+          set -e
+
+          echo ""
+          echo "=== Merging All Results ==="
+          python - "$DOMAIN" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          domain = sys.argv[1].strip().rstrip(".").lower()
+          label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+          domain_pattern = re.compile(rf"^{label}(?:\.{label})+$")
+          if not domain_pattern.fullmatch(domain) or len(domain) > 253:
+              raise SystemExit(f"Invalid domain: {domain!r}")
+
+          hostname_pattern = re.compile(
+              rf"(?<![a-z0-9_.-])(?:{label}\.)*{re.escape(domain)}\.?"
+              rf"(?![a-z0-9_.-])",
+              re.IGNORECASE,
+          )
+          candidates = set()
+          for result_path in sorted(Path("results").glob("*.txt")):
+              for line in result_path.read_text(
+                  encoding="utf-8", errors="ignore"
+              ).splitlines():
+                  for match in hostname_pattern.finditer(line):
+                      candidate = match.group(0).rstrip(".").lower()
+                      if len(candidate) <= 253:
+                          candidates.add(candidate)
+
+          Path("hasilunsorted").write_text(
+              "".join(f"{candidate}\n" for candidate in sorted(candidates)),
+              encoding="utf-8",
+          )
+          print(f"Total unique subdomains found: {len(candidates)}")
+          PY
+      - name: Sort Subdomains
+        run: |
+          python - <<EOF
+          with open('hasilunsorted', 'r') as file:
+              lines = [line.rstrip() for line in file.readlines()]
+          sorted_lines = sorted(lines, key=len)
+          sorted_content = "\n".join(sorted_lines)
+          with open('hasilsorted', 'w') as file:
+              file.write(sorted_content)
+          EOF
+      - name: Run Scan
+        run: |
+          python scan.py hasilsorted
+          echo
+          echo "Result Lists:"
+          cat hosts-hasilsorted
+      - name: Release hosts
+        run: |
+          printf '\n' >> releases/hosts
+          cat hosts-hasilsorted | sudo tee -a releases/hosts > /dev/null
+      - name: Rerelease hosts
+        run: |
+          sed ':a;N;$!ba;s/\n\n\n*/\n\n/g' releases/hosts > releases/hosts.tmp
+          mv releases/hosts.tmp releases/hosts
+      - name: Commit changes
+        env:
+          issue_number: ${{ github.event.issue.number }}
+          # issue_user: ${{ github.event.issue.user.login }}
+        run: |
+          git config --global user.email "gvoze32@yahoo.com"
+          git config --global user.name "zksbot"
+          git add releases/hosts
+          git commit -m "Fix $DOMAIN bug (#$issue_number)"
+      - name: Push changes
+        uses: ad-m/github-push-action@master
+        with:
+          github_token: ${{ secrets.UPDATE_TOKEN }}

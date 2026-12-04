@@ -1,0 +1,113 @@
+name: ChartRelease
+
+on:
+  push:
+    tags:
+      - "[a-z0-9]+-*" # match tags following the 'chart-name-x.y.z'
+
+jobs:
+  # Currently this job with changelog generator only works for the k8up chart...
+  # More charts (e.g. forks) may need additional engineering to get the changelog right.
+  gh-pages:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Required to publish the release and push the chart index to gh-pages
+      pull-requests: read # Required to build the changelog from PRs
+      packages: write # Required to push the chart to ghcr.io
+      id-token: write # Required for Cosign Keyless OIDC flow
+    steps:
+      - name: Download cr
+        uses: giantswarm/install-binary-action@5bef88f65012037dd836117c8d344b21bb559854 # v4.1.0
+        with:
+          binary: cr
+          version: "1.4.0"
+          download_url: https://github.com/helm/chart-releaser/releases/download/v${version}/chart-releaser_${version}_linux_amd64.tar.gz
+          tarball_binary_path: "${binary}"
+          smoke_test: "${binary} version"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: '0'
+
+      - uses: actions/setup-go@90ad2b35f69faf97585ad74d28fa006d2739b7af # v7
+        with:
+          go-version-file: 'charts/go.mod'
+          cache-dependency-path: 'charts/go.sum'
+
+      - name: Configure Git
+        run: |
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
+      - name: Get chart name
+        run: echo "CHART_NAME=$(echo ${GITHUB_REF##*/} | grep --perl-regexp --only-matching '^([a-zA-Z0-9-]+)(?![0-9.]+)')" >> $GITHUB_ENV
+
+      - name: Get chart versions
+        run: |
+          echo "CHART_VERSION=$(yq e '.version' charts/${CHART_NAME}/Chart.yaml)" >> $GITHUB_ENV
+          echo "PREVIOUS_CHART_VERSION=$(git tag --sort=taggerdate --list "k8up-*" | tail -n 2 | head -n 1 | rev | cut -d - -f 1 | rev)" >> $GITHUB_ENV
+      - name: Prepare changelog config
+        run: .github/changelog-charts.sh ${CHART_NAME}
+
+      - name: Generate additional artifacts
+        run: make chart-prepare
+
+      - name: Package Helm chart
+        run: |
+          mkdir -p .cr-index
+          cr package charts/${CHART_NAME}
+          cr upload
+          cr index --push
+        env:
+          CR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CR_OWNER: ${{ github.repository_owner }}
+          CR_GIT_REPO: ${{ github.event.repository.name }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      # Docker credentials are used by both helm push and cosign
+      - name: Login to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # helm push appends the chart name, e.g. ghcr.io/k8up-io/k8up-chart/k8up:<chart version>
+      - name: Push Helm chart to OCI registry
+        run: |
+          set -o pipefail
+          OCI_REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/k8up-chart"
+          helm push ".cr-release-packages/${CHART_NAME}-${CHART_VERSION}.tgz" "oci://${OCI_REPO}" 2>&1 | tee helm-push.log
+          CHART_DIGEST=$(grep -oP 'Digest: \K\S+' helm-push.log)
+          test -n "${CHART_DIGEST}"
+          echo "CHART_OCI_REF=${OCI_REPO}/${CHART_NAME}@${CHART_DIGEST}" >> "$GITHUB_ENV"
+
+      - name: Sign Helm chart
+        run: cosign sign --yes "${CHART_OCI_REF}"
+
+      - name: Verify Helm chart signature
+        run: |
+          cosign verify "${CHART_OCI_REF}" \
+            --certificate-identity "https://github.com/${{ github.workflow_ref }}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+
+      - name: Build changelog from PRs with labels
+        id: build_changelog
+        uses: mikepenz/release-changelog-builder-action@aa013739bbc8e7067dbbecd4525ff11aeb51a84b # v6
+        with:
+          configuration: ".github/configuration.json"
+          ignorePreReleases: true
+          outputFile: .github/release-notes.md
+          fromTag: ${{ env.CHART_NAME }}-${{ env.PREVIOUS_CHART_VERSION }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # there doesn't seem to be any maintained GitHub actions that allow uploading assets after release has been made.
+      - name: Update release
+        run: |
+          gh release upload ${CHART_NAME}-${CHART_VERSION} k8up-crd.yaml
+          gh release edit   ${CHART_NAME}-${CHART_VERSION} --notes-file .github/release-notes.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,173 @@
+# Optimized by ci-cost (https://github.com/mariotavarez/ci-cost)
+# Applied 3 optimizations:
+# - [MEDIUM] Add concurrency group to "build-amd64-releases.yml"
+# - [LOW] Explicitly set fail-fast for large matrix job "build-snapshot" (2052 combinations)
+# - [LOW] Use shallow clone in "build-snapshot" job
+# Estimated savings: ~4 min/run
+#
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+name: Build amd64 Releases
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - branch-*
+  pull_request:
+    branches:
+      - master
+      - branch-*
+    paths:
+      - '.github/workflows/build-amd64-releases.yml'
+      - 'auron-build.sh'
+      - 'dev/docker-build/centos7/Dockerfile'
+
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-snapshot:
+    name: Build amd64
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        sparkver: [spark-3.0, spark-3.1, spark-3.2, spark-3.3, spark-3.4, spark-3.5, spark-4.0, spark-4.1, spark-4.2]
+        scalaver: [ 2.12, 2.13 ]
+        javaver: [ 8, 21 ]
+        auronver: [10.0.0-SNAPSHOT]
+        runner: [ ubuntu-24.04 ]
+        exclude:
+          # Only build on scala-2.13 for spark-3.5+
+          - sparkver: spark-3.0
+            scalaver: '2.13'
+          - sparkver: spark-3.1
+            scalaver: '2.13'
+          - sparkver: spark-3.2
+            scalaver: '2.13'
+          - sparkver: spark-3.3
+            scalaver: '2.13'
+          - sparkver: spark-3.4
+            scalaver: '2.13'
+          - sparkver: spark-3.0
+            javaver: '21'
+          - sparkver: spark-3.1
+            javaver: '21'
+          - sparkver: spark-3.2
+            javaver: '21'
+          - sparkver: spark-3.3
+            javaver: '21'
+          - sparkver: spark-3.4
+            javaver: '21'
+          # Spark 4.x only supports scala-2.13 and java 17+
+          - sparkver: spark-4.0
+            scalaver: '2.12'
+          - sparkver: spark-4.1
+            scalaver: '2.12'
+          - sparkver: spark-4.2
+            scalaver: '2.12'
+          - sparkver: spark-4.0
+            javaver: '8'
+          - sparkver: spark-4.1
+            javaver: '8'
+          - sparkver: spark-4.2
+            javaver: '8'
+          # Spark 4.x JDK 21 builds are handled by explicit rockylinux8 include entries below.
+          - sparkver: spark-4.0
+            scalaver: '2.13'
+            javaver: '21'
+          - sparkver: spark-4.1
+            scalaver: '2.13'
+            javaver: '21'
+          - sparkver: spark-4.2
+            scalaver: '2.13'
+            javaver: '21'
+        include:
+          # Spark 4.x uses rockylinux8 image (with JDK 21)
+          - sparkver: spark-4.0
+            scalaver: '2.13'
+            javaver: '21'
+            auronver: 10.0.0-SNAPSHOT
+            runner: ubuntu-24.04
+            image: rockylinux8
+          - sparkver: spark-4.1
+            scalaver: '2.13'
+            javaver: '21'
+            auronver: 10.0.0-SNAPSHOT
+            runner: ubuntu-24.04
+            image: rockylinux8
+          - sparkver: spark-4.2
+            scalaver: '2.13'
+            javaver: '21'
+            auronver: 10.0.0-SNAPSHOT
+            runner: ubuntu-24.04
+            image: rockylinux8
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          submodules: recursive
+      - uses:  ./.github/actions/setup-rust-toolchain
+
+      - name: Extract spark version
+        run: |
+          raw="${{ matrix.sparkver }}"
+          ver="${raw#spark-}"
+          echo "sparkver_short=$ver" >> $GITHUB_ENV
+
+      - name: Detect osclassfier
+        id: detect-osclassfier
+        run: |
+          osclassfier=$(./build/mvn help:evaluate -Dexpression=os.detected.classifier -q -DforceStdout -P${{ matrix.sparkver }})
+          echo "osclassfier=$osclassfier" >> $GITHUB_ENV
+
+      - name: Get short commit hash
+        id: commit
+        run: echo "short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Cache auron-${{ matrix.sparkver }}_${{ matrix.scalaver }}
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: target-docker/auron-${{matrix.sparkver}}_${{matrix.scalaver}}-release-${{ env.osclassfier }}-${{ matrix.auronver }}.jar
+          key: auron-${{matrix.sparkver}}_${{matrix.scalaver}}-release-${{ env.osclassfier }}-${{ matrix.auronver }}.jar
+
+      - name: Build auron-${{ matrix.sparkver }}_${{ matrix.scalaver }}
+        env:
+          AURON_JAVA_VERSION: ${{ matrix.javaver }}
+          AURON_BUILD_BRANCH: ${{ github.head_ref || github.ref_name }}
+          AURON_BUILD_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          sed -i 's/docker-compose -f/docker compose -f/g' ./auron-build.sh
+          ./auron-build.sh \
+          --docker true \
+          --image ${{ matrix.image || 'centos7' }} \
+          --release \
+          --sparkver ${{ env.sparkver_short }} \
+          --scalaver ${{ matrix.scalaver }}
+
+      - name: Upload auron-${{ matrix.sparkver }}_${{ matrix.scalaver }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: auron-${{matrix.sparkver}}_${{matrix.scalaver}}-${{ matrix.javaver }}-release-${{ env.osclassfier }}-${{ matrix.auronver }}-${{ matrix.runner }}-${{ steps.commit.outputs.short }}.jar
+          path: target-docker/auron-${{matrix.sparkver}}_${{matrix.scalaver}}-release-${{ env.osclassfier }}-${{ matrix.auronver }}.jar
+          overwrite: true

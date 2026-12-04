@@ -1,0 +1,776 @@
+# Heavyweight integration tests
+name: CI · Integration tests
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - docs/
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - docs/
+  workflow_dispatch:
+
+# This workflow only builds and tests; superseded revisions need not retain
+# their large database matrix while the newest revision waits for runners.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  id-token: write # This is required for requesting the JWT
+  contents: read  # This is required for actions/checkout
+
+  
+jobs:
+  preflight:
+    name: Build-independent checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/preflight
+
+  set-version-number:
+    name: Set version number
+    needs: preflight
+    runs-on: ubuntu-latest
+    outputs:
+      nuGetVersion: ${{ steps.gitversion.outputs.majorMinorPatch }}
+      semVer: ${{ steps.gitversion.outputs.fullSemVer }}
+      is-release: ${{ steps.gitversion.outputs.versionSourceDistance == 0 }}
+      #is-release: 'true'
+    
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
+    - name: Setup .NET 11 and .NET 10
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1; public-feed redirect sanitization (#830)
+      with:
+        global-json-file: global.json
+        dotnet-version: 10.0.x
+    - name: Install GitVersion
+      uses: gittools/actions/gitversion/setup@v4.7.0
+      with:
+        versionSpec: '6.x'
+    - name: Determine Version
+      id: gitversion
+      uses: gittools/actions/gitversion/execute@v4.7.0
+      
+  build-standalone:
+    name: Build ${{ matrix.distribution }} cli
+    needs: set-version-number
+
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        distribution: [All, SQLite, SQLServer, MariaDB, PostgreSQL, Oracle]
+        arch: 
+          # - win-x64
+          # - win-x86
+          # - win-arm64
+          # - linux-musl-x64
+          # - linux-musl-arm64
+          - linux-x64
+          # - linux-arm64
+          # - osx-x64
+    steps:
+    - uses: actions/checkout@v7
+    - name: Setup .NET 11 and .NET 10
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1; public-feed redirect sanitization (#830)
+      with:
+        global-json-file: global.json
+        dotnet-version: 10.0.x
+
+    - name: Cache NuGet packages
+      uses: actions/cache@v4
+      with:
+        path: ~/.nuget/packages
+        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.sln', '**/global.json', '**/packages.lock.json') }}
+        restore-keys: |
+          ${{ runner.os }}-nuget-
+
+    - name: Publish self-contained ${{ matrix.arch }}
+      run: dotnet publish -f net11.0 ./src/grate/grate.csproj -r ${{ matrix.arch }} -c release --self-contained -p:SelfContained=true -p:GrateDistribution=${{ matrix.distribution }} -p:ArtifactsPath=${{ runner.temp }}/cli-build -o ./publish/${{ matrix.arch }}/self-contained
+      env:
+        VERSION: ${{ needs.set-version-number.outputs.nuGetVersion }}
+
+    - name: Show GitHub Actions annotations for SQLite migrations
+      if: matrix.distribution == 'All' || matrix.distribution == 'SQLite'
+      shell: pwsh
+      run: ./examples/ci-logging/smoke.ps1 -Grate "./publish/${{ matrix.arch }}/self-contained/grate"
+
+    - name: Upload self-contained ${{ matrix.arch }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: grate-${{ matrix.distribution }}-${{ matrix.arch }}-self-contained-${{ needs.set-version-number.outputs.nuGetVersion }}
+        path: ./publish/${{ matrix.arch }}/self-contained/*
+
+  build-standalone-mac-arm64:
+    if: false
+    name: Build cli
+    needs: set-version-number
+
+    # Use macos-15 to build osx-arm64, it runs on M1, see 
+    # https://github.blog/changelog/2024-01-30-github-actions-introducing-the-new-m1-macos-runner-available-to-open-source/
+    #
+    # I've earlier had problems with that the trimmed, self-contained binary for osx-arm64 that was built on Linux
+    # did not work when opened on an actual mac with arm64.
+
+    runs-on: macos-15
+    strategy:
+      matrix:
+        arch: [ "osx-arm64" ]
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Setup .NET 11 and .NET 10
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1; public-feed redirect sanitization (#830)
+      with:
+        global-json-file: global.json
+        dotnet-version: 10.0.x
+
+    - name: Publish self-contained ${{ matrix.arch }}
+      run: dotnet publish -f net11.0 ./src/grate/grate.csproj -r ${{ matrix.arch }} -c release --self-contained -p:SelfContained=true -o ./publish/${{ matrix.arch }}/self-contained
+      env:
+        VERSION: ${{ needs.set-version-number.outputs.nuGetVersion }}
+
+    - name: Upload self-contained ${{ matrix.arch }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: grate-${{ matrix.arch }}-self-contained-${{ needs.set-version-number.outputs.nuGetVersion }}
+        path: ./publish/${{ matrix.arch }}/self-contained/*
+
+  build-tests:
+    name: Build tests
+    needs: set-version-number
+
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: 
+          #- win-x64
+          - linux-x64
+          #- osx-x64
+    steps:
+    - uses: actions/checkout@v7
+    - name: Setup .NET 11 and earlier
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1; public-feed redirect sanitization (#830)
+      with:
+         global-json-file: global.json
+         dotnet-version: |
+          8.0.x
+          9.0.x
+          10.0.x
+
+    - name: Cache NuGet packages
+      uses: actions/cache@v4
+      with:
+        path: ~/.nuget/packages
+        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.sln', '**/global.json', '**/packages.lock.json') }}
+        restore-keys: |
+          ${{ runner.os }}-nuget-
+
+    - name: Build Test DLLs ${{ matrix.arch }}
+      run: |
+        dotnet restore -r ${{ matrix.arch }} unittests/UnitTests.slnf
+        dotnet publish -f net11.0 -r ${{ matrix.arch }} -c release --no-restore ./unittests/UnitTests.slnf -o ./integration-tests/${{ matrix.arch }}
+
+      env:
+        VERSION: ${{ needs.set-version-number.outputs.nuGetVersion }}
+
+    - name: Upload Test DLLs ${{ matrix.arch }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: integration-tests-${{ matrix.arch }}-${{ needs.set-version-number.outputs.nuGetVersion }}
+        path: ./integration-tests/${{ matrix.arch }}/*
+
+  build-tests-mac-arm64:
+    if: false
+    name: Build tests
+    needs: set-version-number
+
+    runs-on: macos-15
+    strategy:
+      matrix:
+        arch: [ "osx-arm64" ]
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Setup .NET 11 and earlier
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1; public-feed redirect sanitization (#830)
+      with:
+        global-json-file: global.json
+        dotnet-version: |
+          8.0.x
+          9.0.x
+          10.0.x
+
+    - name: Build Test DLLs ${{ matrix.arch }}
+      run: |
+        dotnet restore -r ${{ matrix.arch }} unittests/UnitTests.slnf
+        dotnet publish -f net11.0 -r ${{ matrix.arch }} -c release --no-restore ./unittests/UnitTests.slnf -o ./integration-tests/${{ matrix.arch }}
+
+      env:
+        VERSION: ${{ needs.set-version-number.outputs.nuGetVersion }}
+
+    - name: Upload Test DLLs ${{ matrix.arch }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: integration-tests-${{ matrix.arch }}-${{ needs.set-version-number.outputs.nuGetVersion }}
+        path: ./integration-tests/${{ matrix.arch }}/*
+
+  setup-test-environment:
+    if: false
+    name: Set up test enviroment
+    environment: integration-tests
+    runs-on: ubuntu-latest
+    env:
+      tf_actions_working_dir: "${{ github.workspace }}/test-infra/terraform/test-environment"
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      
+    defaults:
+      run:
+        working-directory: ${{ env.tf_actions_working_dir }}
+
+    outputs:
+      # Need to split the connection string in two, and assemble when used, as GitHub Actions refuses to 
+      # write anything to the outputs that have what it considers sensitive values. And, 'Pwd=<password>'
+      # apparently is.
+      mariadb_connection_string: ${{ steps.show.outputs.mariadb_connection_string }}
+      mariadb_pw: ${{ steps.show.outputs.mariadb_pw }}
+      dbs: ${{ steps.show.outputs.dbs }}
+      #encoded_dbs: ${{ steps.show.outputs.encoded_dbs }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Log into Azure
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Show account info
+        run: >
+          az account show
+
+      - uses: hashicorp/setup-terraform@v4
+
+      - run: terraform init
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform plan
+        id: plan
+        run: terraform plan -input=false
+
+      # - run: echo ${{ steps.plan.outputs.stdout }}
+      # - run: echo ${{ steps.plan.outputs.stderr }}
+      # - run: echo ${{ steps.plan.outputs.exitcode }}
+  
+      - name: Exit on invalid Terraform plan
+        if: steps.plan.outcome == 'failure'
+        run: exit 1
+
+      - name: Terraform Apply
+        id: apply
+        run: terraform apply -auto-approve
+
+      - name: Get terraform outputs
+        id: show
+        run: |
+          terraform show -json > state.json
+
+          # Have to base64 encode, to avoid github seeing a pw, and refuse to output at all
+          DBS=$(cat state.json | jq -c '[ .values.outputs.dbs.value[] | .connectionstring |= @base64 ] ' )
+
+          {
+            echo 'dbs<<EOFAAA'
+            echo ${DBS}
+            echo EOFAAA
+          } >> "$GITHUB_OUTPUT"
+
+  cli-database-integration-tests:
+    # These are published CLI tests against database containers. Image execution
+    # is covered by the native Alpine profile jobs in ci.yml.
+    name: ${{ matrix.variant }} CLI / ${{ matrix.database.name }}
+    timeout-minutes: 25
+
+    needs:
+      - set-version-number
+      - build-standalone
+      - build-tests
+
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [All, Slim]
+        database:
+          - name: "SqlServer 2025"
+            type: SqlServer
+            distribution: SQLServer
+            image: "mcr.microsoft.com/mssql/server:2025-latest"
+          - name: "SqlServer 2022"
+            type: SqlServer
+            distribution: SQLServer
+            image: "mcr.microsoft.com/mssql/server:2022-latest"
+          - name: "SqlServer 2019" 
+            type: SqlServer
+            distribution: SQLServer
+            image: "mcr.microsoft.com/mssql/server:2019-CU26-ubuntu-20.04"
+          - name: "SqlServer 2017" 
+            type: SqlServer
+            distribution: SQLServer
+            image: "mcr.microsoft.com/mssql/server:2017-latest"
+          - name: "SqlServer case-sensitive 2022"
+            type: SqlServerCaseSensitive
+            distribution: SQLServer
+            image: "mcr.microsoft.com/mssql/server:2022-latest"
+          - name: "PostgreSQL 18" 
+            type: PostgreSQL
+            distribution: PostgreSQL
+            image: "postgres:18"
+          - name: "PostgreSQL 17" 
+            type: PostgreSQL
+            distribution: PostgreSQL
+            image: "postgres:17"
+          - name: "PostgreSQL 16" 
+            type: PostgreSQL
+            distribution: PostgreSQL
+            image: "postgres:16"
+          - name: "PostgreSQL 15" 
+            type: PostgreSQL
+            distribution: PostgreSQL
+            image: "postgres:15"
+          - name: "PostgreSQL 14" 
+            type: PostgreSQL
+            distribution: PostgreSQL
+            image: "postgres:14"
+          - name: "PostgreSQL 13" 
+            type: PostgreSQL
+            distribution: PostgreSQL
+            image: "postgres:13"
+          - name: "PostgreSQL 12" 
+            type: PostgreSQL
+            distribution: PostgreSQL
+            image: "postgres:12"
+          - name: "MariaDB 13" 
+            type: MariaDB
+            distribution: MariaDB
+            image: "mariadb:13.0-rc"
+          - name: "MariaDB 12" 
+            type: MariaDB
+            distribution: MariaDB
+            image: "mariadb:12"
+          - name: "MariaDB 11" 
+            type: MariaDB
+            distribution: MariaDB
+            image: "mariadb:11"
+          - name: "MariaDB 10.4" 
+            type: MariaDB
+            distribution: MariaDB
+            image: "mariadb:10.4"
+          - name: "MariaDB 10.10" 
+            type: MariaDB
+            distribution: MariaDB
+            image: "mariadb:10.10"
+          - name: "Sqlite" 
+            type: Sqlite
+            distribution: SQLite
+            image: "irrelevant"
+          - name: "Oracle Free latest" 
+            type: Oracle
+            distribution: Oracle
+            image: "gvenzl/oracle-free:latest-faststart"
+          - name: "Oracle XE latest" 
+            type: Oracle
+            distribution: Oracle
+            image: "gvenzl/oracle-xe:latest-faststart"
+          - name: "Oracle XE 18" 
+            type: Oracle
+            distribution: Oracle
+            image: "gvenzl/oracle-xe:18-faststart"
+
+
+    runs-on: ubuntu-latest
+    steps:
+    - name: Test run info
+      shell: pwsh
+      run: |
+        echo "Test run info:"
+        echo "===================="
+        echo "Name: ${{ matrix.database.name }}"
+        echo "Database type: ${{ matrix.database.type }}"
+        echo "Image: ${{ matrix.database.image }}"
+
+    - uses: actions/checkout@v7
+
+    - uses: actions/download-artifact@v8
+      name: Download executables
+      with:
+        name: grate-${{ matrix.variant == 'All' && 'All' || matrix.database.distribution }}-linux-x64-self-contained-${{ needs.set-version-number.outputs.nuGetVersion }}
+        path: executables/linux-x64
+
+    - uses: actions/download-artifact@v8
+      name: Download test DLLs
+      with:
+        name: integration-tests-linux-x64-${{ needs.set-version-number.outputs.nuGetVersion }}
+        path: integration-tests/linux-x64
+
+    - name: Setup .NET 11 and .NET 10
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1; public-feed redirect sanitization (#830)
+      with:
+        global-json-file: global.json
+        dotnet-version: 10.0.x
+
+    - name: chmod u+x
+      run: chmod u+x $GrateExecutablePath
+      env:
+        GrateExecutablePath: ${{ github.workspace }}/executables/linux-x64/grate
+
+    - name: Docker Test CmdLine
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        . ./scripts/ci/Distribution.Common.ps1
+        Assert-DistributionExecutable -Executable $env:GrateExecutablePath -Distribution $env:GRATE_DISTRIBUTION
+        $testArguments = @(
+          'test', '--test-modules', 'integration-tests/linux-x64/CommandLine.${{ matrix.database.type }}.dll',
+          '--minimum-expected-tests', '1', '--timeout', '20m', '--long-running', '60',
+          '--results-directory', '/tmp/test-results/cli', '--report-xunit-trx',
+          '--coverage', '--coverage-output-format', 'xml', '--coverage-output', 'coverage.xml'
+        )
+        dotnet @testArguments
+        if ($LASTEXITCODE -ne 0) {
+          throw "CommandLine tests failed with exit code $LASTEXITCODE."
+        }
+      env:
+        LogLevel: Information
+        GrateExecutablePath: ${{ github.workspace }}/executables/linux-x64/grate
+        TZ: UTC
+        GrateTestConfig__DockerImage: ${{ matrix.database.image }} 
+        GRATE_DISTRIBUTION: ${{ matrix.variant == 'All' && 'All' || matrix.database.distribution }}
+
+    - name: Docker Test Docker
+      # TODO: We need to integrate build of a docker image to test into the pipeline, and push it to the local registry,
+      # and use that one, to run the integration tests. If not, we are testing the latest published released.
+      #if: ${{ !cancelled() }}
+      if: false
+      shell: pwsh
+      run: |
+        dotnet test --test-modules integration-tests/linux-x64/Docker.${{ matrix.database.type }}.dll `
+          --coverage `
+          --coverage-output-format xml `
+          --coverage-output "/tmp/test-results/docker/Docker.${{ matrix.database.name }}.xml"
+      env:
+        LogLevel: Information
+        TZ: UTC
+        GrateTestConfig__DockerImage: ${{ matrix.database.image }} 
+
+    - name: Upload Unit Test Results
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: "${{ matrix.variant }} CLI ${{ matrix.database.name }} XML test results"
+        path: |
+          /tmp/test-results/cli/
+        retention-days: 1
+
+  integration-test:
+    if: false
+    environment: integration-tests
+    name: ${{ matrix.database.name }}, ${{ matrix.os.name }}
+    needs:
+      - set-version-number
+      - setup-test-environment
+      - build-standalone
+      - build-standalone-mac-arm64
+      - build-tests
+      - build-tests-mac-arm64
+    continue-on-error: true
+    timeout-minutes: 25
+
+    strategy:
+      fail-fast: false
+      # Try to keep this the same as the number of databases we test
+      # (this will avoid many test suites against the same database server simultaneously)
+      max-parallel: 12
+      matrix:
+        os:
+          - name: windows-latest
+            arch: win-x64
+            executable: grate.exe
+          - name: ubuntu-latest
+            arch: linux-x64
+            executable: grate
+          - name: macos-latest
+            arch: osx-x64
+            executable: grate
+          # macos-15 is M1 (arm64)
+          - name: macos-15
+            arch: osx-arm64
+            executable: grate
+        database: ${{ fromJson(needs.setup-test-environment.outputs.dbs) }}
+
+    runs-on: ${{ matrix.os.name }}
+    steps:
+    - name: Test run info
+      shell: pwsh
+      run: |
+        echo "Test run info:"
+        echo "===================="
+        echo "OS: ${{ matrix.os.name }}"
+        echo "Arch: ${{ matrix.os.arch }}"
+        echo "Executable: ${{ matrix.os.executable }}"
+        echo "Database: ${{ matrix.database.name }}"
+        echo "Cleaned database name: ${{ matrix.database.cleaned_name }}"
+
+        echo "Connection string: $([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String( "${{ matrix.database.connectionstring }}" )) )"
+
+    - uses: actions/checkout@v7
+
+    - uses: actions/download-artifact@v8
+      name: Download executables
+      with:
+        name: grate-${{ matrix.os.arch }}-self-contained-${{ needs.set-version-number.outputs.nuGetVersion }}
+        path: executables/${{ matrix.os.arch }}
+
+    - uses: actions/download-artifact@v8
+      name: Download test DLLs
+      with:
+        name: integration-tests-${{ matrix.os.arch }}-${{ needs.set-version-number.outputs.nuGetVersion }}
+        path: integration-tests/${{ matrix.os.arch }}
+
+    - name: Setup .NET 11 and .NET 10
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1; public-feed redirect sanitization (#830)
+      with:
+        global-json-file: global.json
+        dotnet-version: 10.0.x
+
+    - name: chmod u+x
+      run: chmod u+x $GrateExecutablePath
+      if: ${{ matrix.os.arch != 'win-x64' }}
+      env:
+        GrateExecutablePath: ${{ github.workspace }}/executables/${{ matrix.os.arch }}/${{ matrix.os.executable }}
+
+    - name: Log into Azure
+      uses: azure/login@v3
+      with:
+        client-id: ${{ secrets.AZURE_CLIENT_ID }}
+        tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+        subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+    - name: Test lib
+      shell: pwsh
+      # Theses are not stable enought to run against an external database. Disable for now.
+      if: false
+      run: |
+        $env:GrateTestConfig__AdminConnectionString="$([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String( "${{ matrix.database.connectionstring }}" )) )";
+
+        dotnet test integration-tests/${{ matrix.os.arch }}/${{ matrix.database.type }}.dll `
+          --coverage `
+          --coverage-output-format xml `
+          --coverage-output "/tmp/test-results/${{ matrix.os.arch }}/${{ matrix.database.cleaned_name }}.xml"
+
+      env:
+        LogLevel: Critical
+        TZ: UTC
+
+    - name: Test CmdLine
+      if: ${{ !cancelled() }}
+      shell: pwsh
+      run: |
+        $env:GrateTestConfig__AdminConnectionString="$([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String( "${{ matrix.database.connectionstring }}" )) )";
+
+        dotnet test integration-tests/${{ matrix.os.arch }}/CommandLine.${{ matrix.database.type }}.dll `
+          --coverage `
+          --coverage-output-format xml `
+          --coverage-output "/tmp/test-results/${{ matrix.os.arch }}/CommandLine.${{ matrix.database.cleaned_name }}.xml"
+      env:
+        LogLevel: Information
+        GrateExecutablePath: ${{ github.workspace }}/executables/${{ matrix.os.arch }}/${{ matrix.os.executable }}
+        TZ: UTC
+
+    - name: Upload Unit Test Results
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: "${{ matrix.os.arch }} ${{ matrix.database.cleaned_name }} XML test results"
+        path: |
+          /tmp/test-results/${{ matrix.os.arch }}/${{ matrix.database.cleaned_name }}.xml
+          /tmp/test-results/${{ matrix.os.arch }}/CommandLine.${{ matrix.database.cleaned_name }}.xml
+        retention-days: 1
+
+    # - name: Fail build if not successful
+    #   id: fail-if-failed
+    #   run: |
+    #      [ "${FAILURE}" = "true" ] && echo "Failures found. Marking as failed" && exit 1;
+    #      [ "${CANCELLED}" = "true" ] && echo "Job cancelled. Marking as failed" && exit 1;
+    #   if: always()
+    #   #if: contains(steps.*.result, 'failure') || contains(steps.*.result, 'cancelled')
+    #   env:
+    #     FAILURE: ${{ contains(steps.*.result, 'failure') }}
+    #     CANCELLED: ${{ contains(steps.*.result, 'cancelled') }}
+
+  report:
+    runs-on: ubuntu-latest
+    name: Create test report
+    #needs: integration-test
+    needs: cli-database-integration-tests
+    if: always()
+
+    steps:
+      - name: Download XML test reports
+        uses: actions/download-artifact@v8
+        with:
+          path: test-results
+
+      - name: Setup .NET # Required to execute ReportGenerator
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1; public-feed redirect sanitization (#830)
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Create HTML test report
+        uses: danielpalme/ReportGenerator-GitHub-Action@v5
+        with:
+          reports: 'test-results/**/*.xml'
+          targetdir: 'test-outputs' # REQUIRED # The directory where the generated report should be saved.
+          reporttypes: 'HtmlInline;Cobertura' # The output formats and scope (separated by semicolon) Values: Badges, Clover, Cobertura, OpenCover, CsvSummary, Html, Html_Dark, Html_Light, Html_BlueRed, HtmlChart, HtmlInline, HtmlInline_AzurePipelines, HtmlInline_AzurePipelines_Dark, HtmlInline_AzurePipelines_Light, HtmlSummary, Html_BlueRed_Summary, JsonSummary, Latex, LatexSummary, lcov, MarkdownSummary, MarkdownSummaryGithub, MarkdownDeltaSummary, MHtml, SvgChart, SonarQube, TeamCitySummary, TextSummary, TextDeltaSummary, Xml, XmlSummary
+          sourcedirs: '' # Optional directories which contain the corresponding source code (separated by semicolon). The source directories are used if coverage report contains classes without path information.
+          historydir: '' # Optional directory for storing persistent coverage information. Can be used in future reports to show coverage evolution.
+          workingdir: '' # Optional working directory. If available, the targetdir, sourcedirs and historydir are interpreted relative to the working directory (only if not specified as absolute directory).'
+          plugins: '' # Optional plugin files for custom reports or custom history storage (separated by semicolon).
+          assemblyfilters: '+*' # Optional list of assemblies that should be included or excluded in the report. Exclusion filters take precedence over inclusion filters. Wildcards are allowed.
+          classfilters: '+*' # Optional list of classes that should be included or excluded in the report. Exclusion filters take precedence over inclusion filters. Wildcards are allowed.
+          filefilters: '+*' # Optional list of files that should be included or excluded in the report. Exclusion filters take precedence over inclusion filters. Wildcards are allowed.
+          verbosity: 'Info' # The verbosity level of the log messages. Values: Verbose, Info, Warning, Error, Off
+          title: 'grate integration tests' # Optional title.
+          tag: '${{ github.run_number }}_${{ github.run_id }}' # Optional tag or build version.
+          license: '' # Optional license for PRO version. Get your license here: https://reportgenerator.io/pro
+          customSettings: '' # Optional custom settings (separated by semicolon). See: https://github.com/danielpalme/ReportGenerator/wiki/Settings.
+          toolpath: 'reportgeneratortool' # Default directory for installing the dotnet tool.
+
+      # - name: Install smink
+      #   run: |
+      #     BASEURL="https://github.com/erikbra/smink/releases/download/"
+      #     VERSION="0.4.0"
+
+      #     INSTALL_DIR="/tmp/smink"
+      #     SMINK="${INSTALL_DIR}/smink"
+
+      #     FILENAME="smink-linux-x64-${VERSION}.zip"
+      #     FULL_URL="${BASEURL}${VERSION}/${FILENAME}"
+      #     DOWNLOAD_DIR="/tmp/smink-download"
+
+      #     DOWNLOAD_FILE="${DOWNLOAD_DIR}/${FILENAME}"
+
+      #     test -f "${SMINK}" && \
+      #     echo "smink already installed - not installing" || \
+      #     echo "Installing smink v ${VERSION}" && \
+      #     (test -d "${DOWNLOAD_DIR}" || mkdir -p "${DOWNLOAD_DIR}") && \
+      #     (test -d "${INSTALL_DIR}" || mkdir -p "${INSTALL_DIR}") && \
+      #     (test -f "${DOWNLOAD_FILE}" || curl -o "${DOWNLOAD_FILE}" -sL "${FULL_URL}") && \
+      #     unzip -o "${DOWNLOAD_FILE}" -d "${INSTALL_DIR}" 
+
+      #     chmod u+x "${SMINK}"
+
+      # - name: Create HTML test report
+      #   run: |
+
+      #     XML_DIR='/tmp/xml'
+      #     REPORT_DIR='/tmp/test-results'
+
+      #     test -d $XML_DIR  || mkdir $XML_DIR
+      #     find "test-results" -name '*.xml' -exec cp "{}" $XML_DIR \;
+      #     echo "Found the following test results files:"
+      #     ls -1 $XML_DIR
+
+      #     test -d $REPORT_DIR || mkdir $REPORT_DIR
+      #     echo "Running smink"
+      #     /tmp/smink/smink "${XML_DIR}/*.xml" "${REPORT_DIR}/grate integration tests $(date +'%Y-%m-%d %H.%M.%S %z').html" --title "grate integration tests"
+
+
+      - name: Upload HTML test report
+        uses: actions/upload-artifact@v7
+        with:
+          name: HTML test report
+          path: |
+            test-outputs/*.html
+          retention-days: 10
+      
+  teardown-test-environment:
+    name: Tear down test enviroment
+    environment: integration-tests
+    runs-on: ubuntu-latest
+    needs: integration-test
+    #if: always()
+    if: false
+    env:
+      tf_actions_working_dir: "${{ github.workspace }}/test-infra/terraform/test-environment"
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      
+    defaults:
+      run:
+        working-directory: ${{ env.tf_actions_working_dir }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Log into Azure
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Show account info
+        run: >
+          az account show
+
+      - uses: hashicorp/setup-terraform@v4
+
+      - run: terraform init
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - id: plan-destroy
+        run: terraform plan -destroy -input=false
+
+      - name: Terraform Destroy
+        run: terraform destroy -auto-approve
+
+  # fail-if-failed:
+  #   name: Fail build on failure
+  #   if: always()
+  #   needs:
+  #     - integration-test
+  #     - teardown-test-environment
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - name: Fail build if not successful
+  #       id: fail-if-failed
+  #       run: |
+  #         [ "${FAILURE}" = "true" ] && echo "Failures found. Marking as failed" && exit 1;
+  #         [ "${CANCELLED}" = "true" ] && echo "Job cancelled. Marking as failed" && exit 1;
+  #       if: always()
+  #       #if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+  #       env:
+  #         FAILURE: ${{ contains(needs.*.result, 'failure') }}
+  #         CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}

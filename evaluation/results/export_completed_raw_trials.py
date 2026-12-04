@@ -4,7 +4,7 @@ import re
 import statistics
 from pathlib import Path
 
-RESULTS = Path('introduction/results')
+RESULTS = Path(__file__).resolve().parent
 OUTPUT = RESULTS / 'completed_runs_all_members.csv'
 FIELDS = [
     'C_faster_than_B', 'repo_id', 'evaluation_id', 'status', 'B_reused_A',

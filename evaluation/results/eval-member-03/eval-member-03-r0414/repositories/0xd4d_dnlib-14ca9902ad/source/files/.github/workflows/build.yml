@@ -1,0 +1,282 @@
+name: GitHub CI
+on:
+  push:
+    paths: &build-paths
+      - '.github/workflows/**'
+      - '.editorconfig'
+      - 'Examples/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'build.sh'
+      - 'update-banned-symbols.sh'
+      - 'dnlib.sln'
+      - 'dnlib.snk'
+      - 'global.json'
+      - '!**/*.md'
+    branches:
+      - master
+  pull_request:
+    paths: *build-paths
+    branches:
+      - master
+  release:
+    types: released
+
+permissions: {}
+
+# One run per branch/PR/tag. Only PR runs are cancelled when a newer commit is pushed, so a master
+# or release (publish) run is never stopped part-way.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NUGET_USER: 'wtfsck'
+
+jobs:
+  build-ubuntu:
+    name: Build (Ubuntu)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Build
+        shell: bash
+        run: ./build.sh
+
+      # The .NET Framework builds (net45, net35) are tested on Windows
+      - name: Test
+        shell: bash
+        run: tests/test.sh net10.0 net10.0-nts netstandard2.0
+
+      # dnlib can read a file like the Mono runtime does. The tests that compare that with the mono command
+      # need a test run on Mono (the net45 leg, if it's not Windows).
+      - name: Install Mono
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mono-devel
+
+      - name: Test the rules of the Mono runtime
+        shell: bash
+        run: tests/test.sh net45 -- -class "*.MonoMetadataStreamRuleTests" -class "*.MonoMemberListRuleTests"
+
+      - name: Test NativeAOT and trimmed programs
+        shell: bash
+        run: tests/test-aot.sh
+
+      # The tool of tests/coverage.sh --roslyn. It isn't in dnlib.sln and the coverage jobs don't use it, so
+      # nothing else notices if it no longer compiles.
+      - name: Build the coverage highlighter
+        shell: bash
+        run: dotnet build -c Release tests/coverage-highlighter
+
+      - name: Check formatting
+        shell: bash
+        run: |
+          dotnet format
+          if ! git diff --quiet; then
+            git diff | head -100 || true
+            echo "::error::Code isn't formatted. Run 'dotnet format' and commit the result."
+            exit 1
+          fi
+
+      # BannedSymbols.txt must list every OrThrow property so dnlib can't use one by mistake
+      - name: Check src/BannedSymbols.txt
+        shell: bash
+        run: |
+          ./update-banned-symbols.sh
+          if ! git diff --exit-code -- src/BannedSymbols.txt; then
+            echo "::error::src/BannedSymbols.txt is out of date. Run ./update-banned-symbols.sh after ./build.sh and commit the result."
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')
+        with:
+          name: nupkg
+          path: src/bin/Release/*.*nupkg
+          if-no-files-found: error
+          compression-level: 0 # .nupkg/.snupkg files are already zip files
+
+  # Fails if the tests execute less of dnlib's code than they used to: tests were removed, or a lot of code was
+  # added without tests. On Windows too: the Windows PDB code only runs there. The publish job doesn't wait
+  # for this job.
+  coverage:
+    name: Test coverage (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The minimum is a bit below what's measured (89.2% and 95.0%). Raise it when the coverage grows.
+          - name: Ubuntu
+            os: ubuntu-latest
+            minimum: 87
+          - name: Windows
+            os: windows-latest
+            minimum: 93
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      # The version is in .config/dotnet-tools.json, which Dependabot updates
+      - name: Install dotnet-coverage
+        shell: bash
+        run: dotnet tool restore
+
+      - name: Test with coverage
+        shell: bash
+        run: tests/coverage.sh --html --minimum ${{ matrix.minimum }} net10.0
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: coverage-${{ matrix.name }}
+          path: tests/coverage/
+          if-no-files-found: warn
+
+  # Uploads the coverage reports of master to Codecov (stats only, see .github/codecov.yml). A job of its own so
+  # that no build or test code runs with id-token: write. An upload that fails is a warning, the job stays green.
+  codecov:
+    name: Upload coverage to Codecov
+    needs: coverage
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Codecov's OIDC upload, no token
+
+    steps:
+      # Codecov maps the paths in the reports to the files of the repo
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-*
+          path: coverage
+
+      - name: Upload the Ubuntu report
+        id: codecov-ubuntu
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
+          # Upload errors show as an annotation on the run; continue-on-error keeps the step and job green
+          fail_ci_if_error: true
+          files: coverage/coverage-Ubuntu/net10.0.cobertura.xml
+          disable_search: true
+          flags: ubuntu
+
+      - name: Upload the Windows report
+        id: codecov-windows
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
+          fail_ci_if_error: true
+          files: coverage/coverage-Windows/net10.0.cobertura.xml
+          disable_search: true
+          flags: windows
+
+      - name: Warn if coverage upload failed
+        if: steps.codecov-ubuntu.outcome == 'failure' || steps.codecov-windows.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "::warning::Codecov upload failed"
+          echo "⚠️ Codecov upload failed" >> "$GITHUB_STEP_SUMMARY"
+
+  # Make sure it builds on Windows too, and test the code that only runs on Windows or .NET Framework
+  build-windows:
+    name: Build (Windows)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Build
+        shell: bash
+        run: ./build.sh
+
+      - name: Test
+        shell: bash
+        run: tests/test.sh net10.0 net45 net35
+
+      # The tests above run dnlib's net35 build on .NET Framework 4.8. This runs it on .NET Framework 3.5,
+      # which is a Windows feature that isn't turned on.
+      - name: Turn on .NET Framework 3.5
+        shell: pwsh
+        run: Enable-WindowsOptionalFeature -Online -FeatureName NetFx3 -All -NoRestart
+
+      - name: Test on .NET Framework 3.5
+        shell: bash
+        run: tests/test-net35.sh --required
+
+      - name: Test NativeAOT and trimmed programs
+        shell: bash
+        run: tests/test-aot.sh
+
+  # Publishing is kept in its own job so that no build code runs with id-token: write.
+  # The packages come from build-ubuntu, but don't publish if the Windows build fails.
+  publish:
+    name: Publish to nuget.org
+    needs: [build-ubuntu, build-windows]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      id-token: write # Required for NuGet trusted publishing (OIDC) and attestations (Sigstore)
+      attestations: write # Required to store the build provenance attestations
+
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nupkg
+          path: nuget_files
+
+      # Verify with: gh attestation verify <file>.nupkg -R 0xd4d/dnlib
+      - name: Generate build provenance attestations
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'nuget_files/dnlib.*nupkg'
+
+      - name: Get a short-lived nuget.org API key (trusted publishing)
+        id: nuget-login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{env.NUGET_USER}}
+
+      - name: Upload to nuget.org
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{steps.nuget-login.outputs.NUGET_API_KEY}}
+        run: |
+          shopt -s failglob
+          for f in nuget_files/dnlib.*.nupkg; do
+            dotnet nuget push "$f" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+          done

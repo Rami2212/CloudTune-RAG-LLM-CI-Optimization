@@ -1,0 +1,304 @@
+name: Publish
+
+on:
+  # When Release Pull Request is merged
+  pull_request:
+    branches:
+      - main
+      - master
+    types: [closed]
+
+# A release waits for a running release instead of cancelling it.
+# Other closed pull requests (including an unmerged release PR) get their own group,
+# so they never replace a waiting release.
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'Type: Release') && 'release' || github.event.pull_request.number }}"
+  cancel-in-progress: false
+
+env:
+  DOCKER_BASE_NAME: ghcr.io/${{ github.repository }}
+  DOCKER_HUB_BASE_NAME: secretlint/secretlint
+
+jobs:
+  publish:
+    if: |
+      github.event.pull_request.merged == true &&
+      contains(github.event.pull_request.labels.*.name, 'Type: Release')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: npm
+    permissions:
+      contents: write
+      id-token: write  # Required for OIDC
+    outputs:
+      exists_tag: ${{ steps.tag_check.outputs.exists_tag }}
+      version: ${{ env.CURRENT_VERSION }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+      - name: Git Identity
+        run: |
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install
+        run: pnpm install
+      # Define ${CURRENT_VERSION}
+      - name: Set Current Version
+        run: |
+          CURRENT_VERSION=$(node -p 'require("./package.json").version')
+          echo "CURRENT_VERSION=${CURRENT_VERSION}" >> "$GITHUB_ENV"
+      - name: Tag Check
+        id: tag_check
+        run: |
+          GET_API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/git/ref/tags/v${CURRENT_VERSION}"
+          http_status_code=$(curl -LI "$GET_API_URL" -o /dev/null -w '%{http_code}\n' -s \
+            -H "Authorization: token ${GITHUB_TOKEN}")
+          if [ "$http_status_code" -ne "404" ] ; then
+            echo "exists_tag=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish with OIDC
+        if: steps.tag_check.outputs.exists_tag == 'false'
+        run: |
+          pnpm -r publish --no-git-checks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NPM_CONFIG_PROVENANCE: true
+      - name: Create Git Tag
+        if: steps.tag_check.outputs.exists_tag == 'false'
+        uses: pkgdeps/git-tag-action@a5a161774bace8b4e1969dd850c67a7421f1b710 # v3.0.1
+        with:
+          version: ${{ env.CURRENT_VERSION }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          github_repo: ${{ github.repository }}
+          git_commit_sha: ${{ github.sha }}
+          git_tag_prefix: "v"
+
+  publish-binary:
+    needs: [publish]
+    if: needs.publish.outputs.exists_tag == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Install
+        run: pnpm install
+      - name: Build Source Code
+        run: pnpm run build
+      # build the binary
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: "./publish/binary-compiler/.bun-version"
+          no-cache: true
+      - name: Build binary
+        run: bun run build-binary
+        working-directory: ./publish/binary-compiler
+      - name: Upload binary artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-dist
+          path: ./publish/binary-compiler/dist/**
+
+  publish-docker:
+    needs: [publish]
+    if: needs.publish.outputs.exists_tag == 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # includes waiting up to 10 minutes for each npm package
+    timeout-minutes: 60
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare environment
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+          echo "SECRETLINT_VERSION=${VERSION}" >> "$GITHUB_ENV"
+      # `pnpm publish` can return before the npm registry serves the new version.
+      # The Dockerfile installs secretlint and the sarif formatter, and they depend on the exact
+      # version of other @secretlint/* packages, so wait until `npm view` finds the two packages
+      # and then until `npm install` of them (the whole dependency tree) succeeds.
+      - name: Wait for npm packages to be available
+        run: |
+          packages=("secretlint@${SECRETLINT_VERSION}" "@secretlint/secretlint-formatter-sarif@${SECRETLINT_VERSION}")
+          install_dir=$(mktemp -d)
+          for i in $(seq 1 30); do
+            # npm view takes one package at a time
+            if npm view "${packages[0]}" version --prefer-online > /dev/null 2>&1 &&
+              npm view "${packages[1]}" version --prefer-online > /dev/null 2>&1 &&
+              npm install --prefix "${install_dir}" --no-save --no-audit --no-fund --prefer-online "${packages[@]}"; then
+              echo "${packages[*]} can be installed"
+              exit 0
+            fi
+            echo "Waiting for ${packages[*]} (${i}/30)"
+            sleep 20
+          done
+          echo "::error::${packages[*]} can not be installed from npm"
+          exit 1
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Login to GitHub Container Registry
+        run: echo "${GITHUB_TOKEN}" | docker login ghcr.io -u azu --password-stdin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build, smoke test, and push by digest
+        working-directory: ./publish/docker
+        run: |
+          mkdir -p /tmp/digests
+          docker buildx build . \
+            --build-arg "SECRETLINT_VERSION=${SECRETLINT_VERSION}" \
+            --platform ${{ matrix.platform }} \
+            --output "type=docker,name=secretlint:smoke" \
+            --output "type=image,name=${DOCKER_BASE_NAME},push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file /tmp/metadata.json
+          # run the image that was just built by its ID, not by a tag that can move
+          image_id=$(docker image inspect --format '{{.Id}}' secretlint:smoke)
+          docker run --rm "${image_id}" --version
+          digest=$(jq -r '."containerimage.digest"' /tmp/metadata.json)
+          touch "/tmp/digests/${digest#sha256:}"
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-digests-${{ env.PLATFORM_PAIR }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-docker-merge:
+    needs: [publish, publish-docker]
+    if: needs.publish.outputs.exists_tag == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - name: Prepare tags
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          {
+            echo "PKG_TAG=${DOCKER_BASE_NAME}:v${VERSION}"
+            echo "PKG_LATEST_TAG=${DOCKER_BASE_NAME}:latest"
+            echo "HUB_TAG=${DOCKER_HUB_BASE_NAME}:v${VERSION}"
+            echo "HUB_LATEST_TAG=${DOCKER_HUB_BASE_NAME}:latest"
+          } >> "$GITHUB_ENV"
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: docker-digests-*
+          merge-multiple: true
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Login to Registries
+        run: |
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io -u azu --password-stdin
+          echo "${DOCKER_HUB_TOKEN}" | docker login -u efcl --password-stdin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKER_HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          # Each file name in /tmp/digests is a digest
+          digests=()
+          for digest in *; do
+            digests+=("${DOCKER_BASE_NAME}@sha256:${digest}")
+          done
+          docker buildx imagetools create \
+            -t "${PKG_TAG}" \
+            -t "${PKG_LATEST_TAG}" \
+            -t "${HUB_TAG}" \
+            -t "${HUB_LATEST_TAG}" \
+            "${digests[@]}"
+      - name: Verify
+        run: |
+          docker buildx imagetools inspect "${PKG_TAG}"
+          docker buildx imagetools inspect "${HUB_TAG}"
+
+  create-release:
+    needs: [publish, publish-binary]
+    if: needs.publish.outputs.exists_tag == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Download binary artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary-dist
+          path: ./binary-dist
+      # The body of the release pull request is the release note.
+      # gh uploads the assets to a draft and then publishes it, so this works with immutable releases.
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.publish.outputs.version }}
+          RELEASE_TITLE: ${{ github.event.pull_request.title }}
+          RELEASE_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n' "${RELEASE_BODY}" > release-notes.md
+          mapfile -t assets < <(find ./binary-dist -type f | sort)
+          gh release create "v${VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "${RELEASE_TITLE}" \
+            --notes-file release-notes.md \
+            "${assets[@]}"
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const version = process.env.VERSION;
+            const repository = process.env.GITHUB_REPOSITORY;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `🎉 Release https://github.com/${repository}/releases/tag/v${version}`
+            })

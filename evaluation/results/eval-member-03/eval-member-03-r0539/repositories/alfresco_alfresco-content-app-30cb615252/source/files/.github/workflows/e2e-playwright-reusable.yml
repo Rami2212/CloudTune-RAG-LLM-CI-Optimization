@@ -1,0 +1,224 @@
+name: "E2E Playwright (Reusable)"
+
+on:
+  workflow_call:
+    inputs:
+      browser:
+        required: true
+        type: string
+      collect-metrics:
+        description: 'Upload per-test retry/duration metrics for the daily E2E metrics dashboard'
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      REPORT_PORTAL_TOKEN:
+        required: true
+      DOCKER_USERNAME:
+        required: true
+      DOCKER_PASSWORD:
+        required: true
+      QUAY_USERNAME:
+        required: true
+      QUAY_PASSWORD:
+        required: true
+
+env:
+  BASE_URL: http://localhost
+  ADMIN_EMAIL: admin
+  ADMIN_PASSWORD: admin
+  HR_USER: admin
+  HR_USER_PASSWORD: admin
+  PLAYWRIGHT_E2E_HOST: http://localhost:4200
+  GH_BUILD_NUMBER: ${{ github.run_id }}
+  REPORT_PORTAL_URL: ${{ vars.REPORT_PORTAL_URL }}
+  REPORT_PORTAL_TOKEN: ${{ secrets.REPORT_PORTAL_TOKEN }}
+  MAXINSTANCES: 2
+  RETRY_COUNT: 2
+
+jobs:
+  build:
+    name: 'build'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - uses: ./.github/actions/before-install
+      - run: pnpm install --frozen-lockfile
+      - name: upload npm logs
+        uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: npm-logs
+          path: /home/runner/.npm/_logs/
+      - run: pnpm ci:build aca-playwright-shared
+      - run: pnpm build $BUILD_OPTS
+
+      - name: dist cache
+        if: ${{ success() }}
+        uses: actions/cache/save@v6
+        with:
+          path: ./dist/content-ce
+          key: cache-dist-${{ github.run_id }}
+
+  e2es-playwright:
+    needs: [build]
+    name: E2E | ${{ matrix.browser }} | ${{ matrix.e2e-suites.name }} | Playwright
+    runs-on: ubuntu-24.04
+    env:
+      NODE_OPTIONS: --dns-result-order=ipv4first
+      PLAYWRIGHT_BROWSER: ${{ matrix.browser }}
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: ${{ fromJSON(format('["{0}"]', inputs.browser)) }}
+        e2e-suites:
+          - name: "create-actions"
+            id: 1
+          - name: "folder-rules"
+            id: 2
+          - name: "viewer"
+            id: 3
+          - name: "authentication"
+            id: 4
+          - name: "navigation"
+            id: 5
+          - name: "special-permissions-consumer"
+            id: 6
+          - name: "special-permissions-collaborator-locked"
+            id: 23
+          - name: "special-permissions-folders-repository"
+            id: 24
+          - name: "pagination"
+            id: 7
+          - name: "list-views"
+            id: 8
+          - name: "share-action"
+            id: 9
+          - name: "copy-move-actions"
+            id: 10
+          - name: "library-actions"
+            id: 11
+          - name: "info-drawer"
+            id: 12
+          - name: "search"
+            id: 13
+          - name: "upload-download-actions"
+            id: 14
+          - name: "favorite-actions"
+            id: 15
+          - name: "delete-actions"
+            id: 16
+          - name: "edit-actions"
+            id: 17
+          - name: "smoke-test"
+            id: 18
+          - name: "folder-information-actions"
+            id: 19
+          - name: "viewer-actions"
+            id: 20
+          - name: "create-link-actions"
+            id: 21
+          - name: "a11y-personal-files"
+            id: 22
+    steps:
+      - name: Free hosted runner disk space
+        uses: Alfresco/alfresco-build-tools/.github/actions/free-hosted-runner-disk-space@482401ef42e6503cfa54d5873f1a768a0ecb3e0e # v19.11.0
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Deploy local ACS
+        id: deploy-local-acs
+        uses: ./.github/actions/deploy-local-acs
+        with:
+          docker_username: ${{ secrets.DOCKER_USERNAME }}
+          docker_password: ${{ secrets.DOCKER_PASSWORD }}
+          quay_username: ${{ secrets.QUAY_USERNAME }}
+          quay_password: ${{ secrets.QUAY_PASSWORD }}
+          acs_deployment_version: 'master'
+          log_name_identifier: "${{ matrix.browser }}-${{ matrix.e2e-suites.name }}"
+
+      - name: Before install
+        uses: ./.github/actions/before-install
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Restore dist cache
+        uses: actions/cache/restore@v6
+        id: cache
+        with:
+          path: ./dist/content-ce
+          key: cache-dist-${{ github.run_id }}
+
+      - name: Before e2e
+        uses: ./.github/actions/before-e2e
+
+      - name: Check Search Indexing
+        continue-on-error: true
+        run: pnpm ci:check-search-indexing
+        env:
+          ADMIN_PASSWORD_SCRIPT: ${{ env.ADMIN_PASSWORD }}
+
+      # global.setup.ts always launches chromium, so it is installed alongside the matrix browser.
+      - name: Install Playwright browsers + system deps
+        env:
+          PLAYWRIGHT_BROWSER: ${{ matrix.browser }}
+        run: |
+          # Drop the pre-installed azure-cli apt source; it intermittently 403s and breaks `apt-get update`.
+          { grep -rl "packages.microsoft.com/repos/azure-cli" /etc/apt/sources.list.d/ 2>/dev/null || true; } | while IFS= read -r f; do
+            echo "Removing flaky apt source: $f"
+            sudo rm -f "$f"
+          done
+
+          browsers=$(echo "chromium ${PLAYWRIGHT_BROWSER}" | tr ' ' '\n' | awk '!seen[$0]++' | tr '\n' ' ')
+          echo "Installing Playwright browsers: $browsers"
+
+          for attempt in 1 2 3; do
+            if npx playwright install --with-deps $browsers; then
+              exit 0
+            fi
+            sleep_s=$((attempt * 10))
+            echo "playwright install attempt $attempt failed, retrying in ${sleep_s}s..."
+            sleep "$sleep_s"
+          done
+          echo "playwright install failed after 3 attempts"
+          exit 1
+
+      - name: Run e2e playwright
+        uses: ./.github/actions/run-e2e-playwright
+        with:
+          options: "${{ matrix.e2e-suites.name }}"
+          artifact-name: "${{ matrix.browser }}-${{ matrix.e2e-suites.name }}"
+          test-runner: playwright
+          suite-attempts: '2'
+          metrics-dir: ${{ inputs.collect-metrics && format('{0}/e2e-metrics', github.workspace) || '' }}
+        env:
+          PLAYWRIGHT_BROWSER: ${{ matrix.browser }}
+
+      - name: Upload E2E metrics
+        if: ${{ always() && inputs.collect-metrics }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-metrics-${{ matrix.browser }}-${{ matrix.e2e-suites.name }}
+          path: ${{ github.workspace }}/e2e-metrics
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
+
+      - name: Debug Ingress Controller Logs
+        if: always() && steps.deploy-local-acs.outcome == 'success'
+        run: |
+            kubectl logs -n ingress-nginx -l app.kubernetes.io/name=ingress-nginx --tail=-1
+
+      - name: Spit cluster status after integration tests
+        if: always()
+        run: |
+          kubectl get all --all-namespaces
+          kubectl describe pod

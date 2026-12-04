@@ -1,0 +1,174 @@
+name: tagpr and release
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "release tag"
+        required: false
+        type: string
+
+permissions:
+  pull-requests: write
+  packages: write
+  contents: write
+  actions: write
+
+jobs:
+  tagpr:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: Songmu/tagpr@e1250d6c84e4425db82b5e90549d62dfe23e9ebe # v1.21.4
+        id: tagpr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        if: ${{ github.event_name != 'workflow_dispatch' }} # skip on workflow_dispatch
+      - name: Determine release tag
+        id: tag
+        run: echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+        env:
+          TAG: ${{ inputs.tag || steps.tagpr.outputs.tag }}
+
+  # after tagpr adds a release tag, or workflow_dispatch, generate code for all services once
+  # (the generated code is OS/arch independent), then build binaries for each OS/arch in parallel
+  # and upload them to the draft release created by tagpr.
+  gen:
+    needs: tagpr
+    if: ${{ needs.tagpr.outputs.tag != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          large-packages: false # slow, and the rest frees enough space
+          swap-storage: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.tagpr.outputs.tag }}
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27"
+          cache: true
+
+      - name: Generate code for all services
+        run: |
+          cp all-services.yaml gen.yaml
+          make gen
+
+      - name: Upload generated code
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: generated
+          path: |
+            gen.yaml
+            go.mod
+            go.sum
+            *_gen.go
+            cmd/awslim-gen/gen.go
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    needs: [tagpr, gen]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, darwin]
+        arch: [amd64, arm64]
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          large-packages: false # slow, and the rest frees enough space
+          swap-storage: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.tagpr.outputs.tag }}
+
+      - name: Download generated code
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: generated
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27"
+          cache: true
+
+      - name: Build for all services
+        run: |
+          make awslim VERSION="$TAG"
+        env:
+          TAG: ${{ needs.tagpr.outputs.tag }}
+          AWSLIM_OS: ${{ matrix.os }}
+          AWSLIM_ARCH: ${{ matrix.arch }}
+
+      - name: Package and upload
+        run: |
+          name="awslim_${TAG#v}_${AWSLIM_OS}_${AWSLIM_ARCH}"
+          tar czf "${name}.tar.gz" awslim LICENSE README.md
+          sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          gh release upload "$TAG" "${name}.tar.gz" "${name}.tar.gz.sha256" --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.tagpr.outputs.tag }}
+          AWSLIM_OS: ${{ matrix.os }}
+          AWSLIM_ARCH: ${{ matrix.arch }}
+
+  # merge checksums and publish the draft release
+  release:
+    needs: [tagpr, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish release
+        run: |
+          gh release download "$TAG" --pattern '*.sha256' --dir checksums
+          cat checksums/*.sha256 > checksums.txt
+          gh release upload "$TAG" checksums.txt --clobber
+          for f in checksums/*.sha256; do
+            gh release delete-asset "$TAG" "$(basename "$f")" --yes
+          done
+          gh release edit "$TAG" --draft=false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.tagpr.outputs.tag }}
+
+  docker:
+    needs: tagpr
+    if: ${{ needs.tagpr.outputs.tag != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.tagpr.outputs.tag }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Docker Login
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: $GITHUB_ACTOR
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: docker
+        run: |
+          make docker-build-and-push

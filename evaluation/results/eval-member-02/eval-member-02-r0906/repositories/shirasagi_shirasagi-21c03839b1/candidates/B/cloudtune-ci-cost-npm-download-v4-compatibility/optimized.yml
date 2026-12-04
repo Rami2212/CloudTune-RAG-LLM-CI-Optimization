@@ -1,0 +1,190 @@
+# Optimized by ci-cost (https://github.com/mariotavarez/ci-cost)
+# Applied 1 optimization:
+# - [LOW] Explicitly set fail-fast for large matrix job "test" (12 combinations)
+# Estimated savings: ~2 min/run
+#
+# This workflow uses actions that are not certified by GitHub.
+# They are provided by a third-party and are governed by
+# separate terms of service, privacy policy, and support
+# documentation.
+# This workflow will download a prebuilt Ruby version, install dependencies and run tests with Rake
+# For more information see: https://github.com/marketplace/actions/setup-ruby-jruby-and-truffleruby
+
+name: Ruby-3.3
+
+on:
+  push:
+    branches: [ master, main ]
+
+env:
+  DISABLE_SPRING: 1
+
+jobs:
+  test:
+    permissions:
+      contents: read
+      packages: read
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        parallelism: [ 12 ]
+        id: [ 0,1,2,3,4,5,6,7,8,9,10,11 ]
+    steps:
+      - name: Free Disk Space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          # 削除するものに true を、削除しないものに false をセットする
+          #
+          # 注意：
+          # 当然、空き容量はあればあるほど良いが、true の数を多くすればするほどテストの実行時間が長くなる
+          # すべてを true にすると、1並列当たり3分ぐらいかかる。6並列だと18分、10並列だと30分もかかる
+          # テストが完了する最低限の空きがあれば十分なので、true にするのもほどほどに
+          tool-cache: false
+          android: false # trueにすると11GiBの削減
+          dotnet: false # trueにすると5.1GiBの削減
+          haskell: true # trueにすると3.6GiBの削減
+          large-packages: false
+          docker-images: false
+          swap-storage: false
+      - uses: actions/checkout@v7
+      - name: Generate ja_JP.UTF-8
+        run: |
+          sudo locale-gen ja_JP
+          sudo update-locale LANG=ja_JP.UTF-8
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Start MongoDB
+        uses: supercharge/mongodb-github-action@1.12.1
+        with:
+          mongodb-version: 7.0
+      - name: Prepare Ldap
+        run: docker pull osixia/openldap
+      - name: Prepare Shirasagi Mail
+        run: |
+          docker pull ghcr.io/shirasagi/mail:latest
+          docker tag ghcr.io/shirasagi/mail:latest shirasagi/mail:latest
+      - name: Launch Shirasagi Mail
+        run: |
+          docker run --name test_mail -d -p 10143:143 -p 10587:587 shirasagi/mail
+      - name: Prepare Michecker
+        run: |
+          docker pull ghcr.io/shirasagi/michecker:latest
+          docker tag ghcr.io/shirasagi/michecker:latest shirasagi/michecker:latest
+      - name: Prepare Elasticsearch
+        run: |
+          docker pull ghcr.io/shirasagi/elasticsearch:8
+          docker tag ghcr.io/shirasagi/elasticsearch:8 shirasagi/elasticsearch:latest
+      - name: Launch Elasticsearch
+        id: elasticsearch
+        run: |
+          container_id=$(docker run -d --name elasticsearch -p 9200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e xpack.security.http.ssl.enabled=false shirasagi/elasticsearch)
+          if [ $? -ne 0 ]; then
+            exit $?
+          fi
+          echo $container_id
+          echo "CONTAINER_ID=$container_id" >> $GITHUB_OUTPUT
+      - name: Prepare Ckan
+        run: |
+          docker pull ghcr.io/shirasagi/ckan:latest
+          docker tag ghcr.io/shirasagi/ckan:latest shirasagi/ckan:latest
+      - name: Launch Ckan
+        id: ckan
+        run: |
+          container_id=$(docker run -d --name ckan -p 8080:80 shirasagi/ckan)
+          if [ $? -ne 0 ]; then
+            exit $?
+          fi
+          echo $container_id
+          echo "CONTAINER_ID=$container_id" >> $GITHUB_OUTPUT
+      - name: Install pre requisites
+        uses: awalsh128/cache-apt-pkgs-action@v1
+        with:
+          packages: imagemagick libmagick++-dev sox libsox-dev lame libmp3lame-dev mecab libmecab-dev mecab-ipadic-utf8 open-jtalk open-jtalk-mecab-naist-jdic graphicsmagick
+          version: 1.0
+      - name: Google Chrome Version
+        run: |
+          which google-chrome
+          /usr/bin/google-chrome --version
+        continue-on-error: true
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: 'yarn'
+      - name: Install node modules
+        run: yarn install --frozen-lockfile
+      - name: Install MeCab Ruby
+        run: |
+          tar xzf vendor/mecab/mecab-ruby-0.996.tar.gz
+          cd mecab-ruby-0.996 && bundle exec ruby extconf.rb && make && sudo make install
+      #    - name: Prepare Assets
+      #      run: bash .travis.d/exec.sh before_script 05-bin-deploy
+      - name: Prepare Config
+        run: bash .travis.d/exec.sh before_script 10-copy-config
+      - name: Prepare kana.yml
+        run: |
+          cp config/defaults/kana.yml config/
+          sed -i "s#/usr/local/libexec/mecab/mecab-dict-index#/usr/lib/mecab/mecab-dict-index#" config/kana.yml
+          sed -i "s#/usr/local/lib/mecab/dic/ipadic#/usr/share/mecab/dic/ipadic#" config/kana.yml
+          diff -u config/defaults/kana.yml config/kana.yml || true
+      - name: Prepare voice.yml
+        run: |
+          cp config/defaults/voice.yml config/
+          sed -i "s#/usr/local/bin/open_jtalk#/usr/bin/open_jtalk#" config/voice.yml
+          sed -i "s#/usr/local/dic#/var/lib/mecab/dic/open-jtalk/naist-jdic#" config/voice.yml
+          sed -i "s#/usr/local/bin/sox#/usr/bin/sox#" config/voice.yml
+          sed -i "s#/usr/local/bin/lame#/usr/bin/lame#" config/voice.yml
+          diff -u config/defaults/voice.yml config/voice.yml || true
+      - name: Prepare ImageMagick-6 policy
+        run: |
+          cd /etc/ImageMagick-6
+          sudo sed -i "s#<policy domain=\"coder\" rights=\"none\" pattern=\"PDF\" />#<policy domain=\"coder\" rights=\"read\" pattern=\"PDF\" />#" policy.xml
+          echo "### /etc/ImageMagick-6/policy.xml ###"
+          cat policy.xml
+      - name: Running Docker Containers
+        run: docker ps -a
+      - name: Bundle assets
+        run: npx webpack-cli build
+      - name: Run tests
+        run: |
+          file_list=$(bundle exec ruby .travis.d/split_specs.rb -p ${{ matrix.parallelism }} -i ${{ matrix.id }})
+          if [ $? -ne 0 ]; then
+            exit 1
+          fi
+          echo $file_list | xargs bundle exec rspec
+        env:
+          TZ: "Asia/Tokyo"
+          LANG: ja_JP.UTF-8
+          LC_ALL: ja_JP.UTF-8
+          allow_open_jtalk: 1
+          LDAP_TEST: enable
+          ES_CONTAINER_ID: ${{ steps.elasticsearch.outputs.CONTAINER_ID }}
+          CKAN_CONTAINER_ID: ${{ steps.ckan.outputs.CONTAINER_ID }}
+          ANALYZE_COVERAGE: disabled
+          CAPYBARA_MAX_WAIT_TIME: 30
+          DOWNLOAD_MAX_WAIT_TIME: 10
+          driver: chrome
+          # driver: firefox
+          # driver: random
+      #CI実行中にElasticsearchに問題が発生した場合、
+      #このステップを有効にしElasticsearchのログを確認すること
+      #- name: After test
+      #  if: always()
+      #  run: |
+      #    echo "curl -i http://localhost:9200"
+      #    curl -i --connect-timeout 5 --max-time 30 http://localhost:9200 || true
+      #    echo "curl -i http://localhost:9200/_cluster/health"
+      #    curl -i --connect-timeout 5 --max-time 30 http://localhost:9200/_cluster/health || true
+      #    echo "docker logs elasticsearch"
+      #    docker logs elasticsearch | tail
