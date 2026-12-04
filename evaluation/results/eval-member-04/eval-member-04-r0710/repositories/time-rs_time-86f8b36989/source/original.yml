@@ -1,0 +1,724 @@
+name: Build
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  __MSRV: &msrv "1.88.0"
+  CHECK_SHARDS: 6 # for *each* MSRV and stable, so double for total check jobs
+  MIRI_SHARDS: 16 # 30 (runners available) - 3 * 6 (check shards) - 1 (misc) - 1 (random test that takes longer)
+  TARGET_GROUPS: >
+    {
+      "no_std": [
+        "thumbv7em-none-eabihf"
+      ],
+      "std_no_offset": [
+        "x86_64-unknown-netbsd",
+        "x86_64-unknown-illumos",
+        "wasm32-wasip1"
+      ],
+      "std_with_offset": [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+        "x86_64-pc-windows-gnu"
+      ],
+      "wasm": [
+        "wasm32-unknown-unknown"
+      ]
+    }
+  KINDS: >
+    [{
+      "name": "no_std",
+      "targetGroups": ["no_std", "std_no_offset", "std_with_offset"],
+      "exclude": [
+        "std",
+        "wasm-bindgen",
+        "formatting",
+        "serde-human-readable",
+        "serde-well-known",
+        "local-offset",
+        "quickcheck"
+      ],
+      "enable": ["macros"],
+      "groups": [["serde", "rand"]]
+    }, {
+      "name": "std_no_offset",
+      "targetGroups": ["std_no_offset", "std_with_offset"],
+      "exclude": ["wasm-bindgen", "local-offset"],
+      "enable": ["macros", "std"],
+      "groups": [
+        ["serde", "rand"],
+        ["formatting", "parsing"],
+        ["serde-human-readable", "serde-well-known"]
+      ]
+    }, {
+      "name": "std_with_offset",
+      "targetGroups": ["std_with_offset"],
+      "exclude": [],
+      "enable": ["macros", "wasm-bindgen", "std", "local-offset"],
+      "groups": [
+        ["serde", "rand"],
+        ["formatting", "parsing"],
+        ["serde-human-readable", "serde-well-known"]
+      ]
+    }, {
+      "name": "wasm",
+      "targetGroups": ["wasm"],
+      "exclude": ["rand", "rand08", "rand09", "rand010", "quickcheck", "local-offset"],
+      "enable": ["macros"],
+      "groups": [["formatting", "parsing"], ["serde-human-readable", "serde-well-known"]]
+    }]
+
+defaults:
+  run:
+    shell: bash
+
+permissions: {}
+
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["**"]
+    paths-ignore:
+      - "**.md"
+      - LICENSE-Apache
+      - LICENSE-MIT
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "**/LICENSE-Apache"
+      - "**/LICENSE-MIT"
+      - .github/FUNDING.yml
+      - .editorconfig
+      - .gitignore
+      - logo.svg
+jobs:
+  compute-shards:
+    name: Compute shards
+    runs-on: &default-os ubuntu-latest
+    if: &pr-or-push (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) || github.event_name == 'push'
+    outputs:
+      check-matrix: ${{ steps.build-check-matrix.outputs.matrix }}
+      miri-matrix: ${{ steps.build-miri-matrix.outputs.matrix }}
+    steps:
+      - name: Build check matrix
+        id: build-check-matrix
+        run: |
+          MATRIX=$(jq -c -n \
+            --argjson shards "${{ env.CHECK_SHARDS }}" \
+            --arg msrv "${{ env.__MSRV }}" \
+            '[
+              range(1; $shards + 1) as $shard |
+              {shard: $shard, version: $msrv, name: "MSRV"},
+              {shard: $shard, version: "stable", name: "stable"}
+            ]')
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+      - name: Build miri matrix
+        id: build-miri-matrix
+        run: |
+          MATRIX=$(jq -c -n \
+            --argjson shards "${{ env.MIRI_SHARDS }}" \
+            '[
+              range(1; $shards + 1) as $shard |
+              {shard: $shard}
+            ]')
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  check-targets:
+    name: Type checking (${{ matrix.name }}, shard ${{ matrix.shard }})
+    runs-on: *default-os
+    permissions:
+      contents: read
+    needs: compute-shards
+    if: *pr-or-push
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.compute-shards.outputs.check-matrix) }}
+
+    steps:
+      - &checkout
+        name: Checkout sources
+        uses: actions/checkout@v7
+
+      - &cache
+        name: Cache cargo output
+        uses: Swatinem/rust-cache@v2
+
+      - parallel:
+          - name: Install toolchain
+            uses: dtolnay/rust-toolchain@master
+            with:
+              toolchain: ${{ matrix.version }}
+
+          - name: Install cargo-hack
+            uses: taiki-e/install-action@cargo-hack
+
+      - name: Remove dev-dependencies
+        run: |
+          cargo hack check --remove-dev-deps -p time --features macros --target x86_64-unknown-linux-gnu
+
+      - name: Generate shard commands
+        id: generate
+        run: |
+          set -euo pipefail
+
+          shard="${{ matrix.shard }}"
+          shards="${{ env.CHECK_SHARDS }}"
+          output=$(mktemp)
+
+          cmds=()
+
+          # Collect all commands
+          while IFS= read -r kind; do
+            exclude=$(jq -r '.exclude // [] | join(",")' <<< "$kind")
+            enable=$(jq -r '.enable // [] | join(",")' <<< "$kind")
+            groups=$(jq -c '.groups // []' <<< "$kind")
+
+            mapfile -t targets < <(
+              jq -r --argjson k "$kind" '[$k.targetGroups[]] as $gs | .[$gs[]][]' <<< "$TARGET_GROUPS" | sort -u
+            )
+
+            if [ ${#targets[@]} -eq 0 ]; then continue; fi
+
+            group_args=()
+            while IFS= read -r g; do
+              [ -z "$g" ] && continue
+              features=$(jq -r 'join(",")' <<< "$g")
+              group_args+=(--group-features "$features")
+            done < <(jq -c '.[]' <<< "$groups")
+
+            args=(hack --print-command-list check -p time --no-dev-deps --feature-powerset --optional-deps)
+            args+=(--exclude-features "default,$exclude")
+            if [ -n "$enable" ]; then
+              args+=(--features "$enable")
+            fi
+            args+=("${group_args[@]}")
+            args+=(--exclude-all-features)
+            for t in "${targets[@]}"; do
+              args+=(--target "$t")
+            done
+
+            while IFS= read -r cmd; do
+              cmds+=("$cmd")
+            done < <(cargo "${args[@]}" | awk '
+              { sub(/[ \t]+$/, "") }
+              /^info:/ || /^$/ { next }
+              /^[ \t]/ { gsub(/^[ \t]+/, ""); buf = buf " " $0; next }
+              { if (buf != "") print buf; buf = $0 }
+              END { if (buf != "") print buf }
+            ')
+          done < <(jq -c '.[]' <<< "$KINDS")
+
+          # Sort by target for better compile times
+          mapfile -t cmds < <(
+            printf '%s\n' "${cmds[@]}" | awk '
+              {
+                tgt = ""
+                if (match($0, /--target[ \t]+[^ \t]+/)) {
+                  s = substr($0, RSTART, RLENGTH)
+                  gsub(/^--target[ \t]+/, "", s)
+                  tgt = s
+                }
+                printf "%s\x1f%s\n", tgt, $0
+              }
+            ' | sort -t$'\x1f' -k1,1 | cut -d$'\x1f' -f2-
+          )
+          # Assign commands to shards and output those for this shard
+          shard_loads=()
+          declare -A target_shards
+
+          for cmd in "${cmds[@]}"; do
+            tgt=""
+            [[ $cmd =~ --target[[:space:]]+([^[:space:]]+) ]] && tgt="${BASH_REMATCH[1]}"
+
+            min_load=${shard_loads[0]:-0}
+            for ((i = 1; i < shards; i++)); do
+              if (( ${shard_loads[i]:-0} < min_load )); then
+                min_load=${shard_loads[i]:-0}
+              fi
+            done
+
+            chosen=0
+            for ((i = 0; i < shards; i++)); do
+              if (( ${shard_loads[i]:-0} != min_load )); then continue; fi
+              chosen=$i
+              if [[ -n $tgt ]] && [[ " ${target_shards[$tgt]-} " == *" $i "* ]]; then
+                break
+              fi
+            done
+
+            (( ++shard_loads[chosen] ))
+            if [[ -n $tgt ]]; then
+              target_shards[$tgt]="${target_shards[$tgt]-} $chosen "
+            fi
+            if (( chosen == shard - 1 )); then
+              printf '%s\n' "$cmd"
+            fi
+          done > "$output"
+
+          SHARD_COMMANDS=$(wc -l < "$output")
+          echo "count=$SHARD_COMMANDS" >> "$GITHUB_OUTPUT"
+          echo "path=$output" >> "$GITHUB_OUTPUT"
+
+          if [ "$SHARD_COMMANDS" -eq 0 ]; then echo "No commands for this shard"; exit 0; fi
+
+      - name: Install targets
+        run: |
+          set -euo pipefail
+
+          NEEDED_TARGETS=$(grep -oP '(?<=--target )\S+' "${{ steps.generate.outputs.path }}" \
+            | sort -u | paste -sd ' ' || true)
+          if [ -n "$NEEDED_TARGETS" ]; then
+            rustup target add $NEEDED_TARGETS
+          fi
+
+      - name: Run shard commands
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COMMANDS: ${{ steps.generate.outputs.count }}
+        run: |
+          set -euo pipefail
+
+          count=0
+          while IFS= read -r cmd; do
+            [ -z "$cmd" ] && continue
+            count=$((count + 1))
+            echo "::group::[$count/$SHARD_COMMANDS] $cmd"
+            eval "$cmd"
+            echo "::endgroup::"
+          done < "${{ steps.generate.outputs.path }}"
+
+  test:
+    name: Test (${{ matrix.os.name }}, ${{ matrix.rust.name }})
+    runs-on: ${{ matrix.os.value }}
+    permissions:
+      contents: read
+    if: *pr-or-push
+    strategy:
+      matrix:
+        rust:
+          - { version: *msrv, name: MSRV }
+          - { version: stable, name: stable }
+        os:
+          - { name: Ubuntu, value: ubuntu-latest }
+          - { name: Windows, value: windows-latest }
+          - { name: MacOS, value: macOS-latest }
+
+    steps:
+      - *checkout
+      - *cache
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust.version }}
+
+      - name: Test
+        run: cargo test -p time --all-features
+
+  miri-prepare:
+    name: Prepare miri
+    runs-on: *default-os
+    permissions:
+      contents: read
+      actions: write
+    if: *pr-or-push
+    steps:
+      - *checkout
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - name: Cache cargo output
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miri-cache
+
+      - name: Setup Miri sysroot
+        run: cargo miri setup
+
+      - name: Copy sysroot to workspace
+        run: |
+          mkdir -p miri-sysroot
+          cp -a "$HOME/.cache/miri/lib" miri-sysroot/
+
+      - name: Enumerate miri tests
+        run: cargo miri test --no-run -p time --all-features
+        env:
+          MIRI_SYSROOT: ${{ github.workspace }}/miri-sysroot
+          MIRIFLAGS: &miriflags -Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-symbolic-alignment-check
+          QUICKCHECK_MAX_TESTS: 100
+
+      - name: List tests and create shard files
+        env:
+          MIRI_SYSROOT: ${{ github.workspace }}/miri-sysroot
+        run: |
+          set -euo pipefail
+
+          MIRI_SHARDS='${{ env.MIRI_SHARDS }}'
+
+          # Capture binary paths from the --no-run output.
+          # Lib+doc tests share the time-<hash> binary; integration tests use tests-<hash>.
+          LIB_BINARY=$(cargo +nightly miri test --no-run -p time --all-features --lib 2>&1 \
+            | grep -oP 'target/miri/[^ )]+')
+          TESTS_BINARY=$(cargo +nightly miri test --no-run -p time --all-features --test tests 2>&1 \
+            | grep -oP 'target/miri/[^ )]+')
+
+          echo "lib binary: $LIB_BINARY"
+          echo "tests binary: $TESTS_BINARY"
+
+          mkdir -p miri-tests
+
+          # Lib tests
+          cargo test -p time --all-features --lib -- --list 2>/dev/null \
+            | grep -oP '^[\w:]+(?=: test$)' \
+            | awk -v n="$MIRI_SHARDS" '{ f="miri-tests/shard-" ((NR-1) % n + 1); print "lib " $0 >> f }'
+
+          # Integration tests
+          cargo test -p time --all-features --test tests -- --list 2>/dev/null \
+            | grep -oP '^[\w:]+(?=: test$)' \
+            | awk -v n="$MIRI_SHARDS" '{ f="miri-tests/shard-" ((NR-1) % n + 1); print "tests " $0 >> f }'
+
+          # Doc tests
+          cargo test -p time --all-features --doc -- --list 2>/dev/null \
+            | sed -n 's/: test$//p' \
+            | awk -v n="$MIRI_SHARDS" '{ f="miri-tests/shard-" ((NR-1) % n + 1); print "doc " $0 >> f }'
+
+          for s in $(seq 1 "$MIRI_SHARDS"); do
+            count=$(wc -l < "miri-tests/shard-$s")
+            echo "shard $s: $count tests"
+          done
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: miri-artifact
+          path: |
+            miri-sysroot/
+            miri-tests/
+
+  miri:
+    name: Test (miri, shard ${{ matrix.shard }})
+    runs-on: *default-os
+    permissions:
+      contents: read
+      actions: read
+    needs:
+      - compute-shards
+      - miri-prepare
+    if: *pr-or-push
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.compute-shards.outputs.miri-matrix) }}
+
+    steps:
+      - *checkout
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - parallel:
+          - name: Cache cargo output
+            uses: Swatinem/rust-cache@v2
+            with:
+              shared-key: miri-cache
+
+          - name: Download artifact
+            uses: actions/download-artifact@v8
+            with:
+              name: miri-artifact
+
+      - name: Fix build script permissions
+        run: |
+          find target/miri -name 'build-script-build' -exec chmod +x {} \; || true
+
+      - name: Run shard tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          MIRIFLAGS: *miriflags
+          QUICKCHECK_MAX_TESTS: 100
+        run: |
+          set -euo pipefail
+
+          export MIRI_SYSROOT="$PWD/miri-sysroot"
+
+          shard_file="miri-tests/shard-$SHARD"
+          if [ ! -f "$shard_file" ] || [ ! -s "$shard_file" ]; then
+            echo "No tests for this shard"
+            exit 0
+          fi
+
+          # Group tests by source type (newline-separated for space-safe doc test names)
+          lib_tests=""
+          tests_tests=""
+          doc_tests=""
+          while IFS=' ' read -r source_type test_name; do
+            case "$source_type" in
+              lib)   lib_tests="${lib_tests}${test_name}"$'\n' ;;
+              tests) tests_tests="${tests_tests}${test_name}"$'\n' ;;
+              doc)   doc_tests="${doc_tests}${test_name}"$'\n' ;;
+            esac
+          done < "$shard_file"
+
+          run_group() {
+            local label="$1" tests="$2" extra_args="$3"
+            [ -z "$tests" ] && return 0
+            local n
+            n=$(printf '%s' "$tests" | wc -l)
+            echo "::group::$label ($n tests in shard)"
+            test_args=()
+            while IFS= read -r test_name; do
+              [ -z "$test_name" ] && continue
+              test_args+=("$test_name")
+            done < <(printf '%s' "$tests")
+            cargo miri test -p time --all-features $extra_args -- --exact "${test_args[@]}"
+            local exit_code=$?
+            echo "::endgroup::"
+            return "$exit_code"
+          }
+
+          fails=0
+          run_group "Lib tests" "$lib_tests" "--lib" || fails=$((fails + 1))
+          run_group "Integration tests" "$tests_tests" "--test tests" || fails=$((fails + 1))
+          run_group "Doc tests" "$doc_tests" "--doc" || fails=$((fails + 1))
+
+          if [ "$fails" -ne 0 ]; then
+            exit 1
+          fi
+
+  miri-cleanup:
+    name: Clean up miri artifact
+    runs-on: *default-os
+    permissions:
+      actions: write
+    needs: miri
+    if: ${{ always() && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) || github.event_name == 'push') }}
+    steps:
+      - uses: geekyeggo/delete-artifact@v6
+        with:
+          name: miri-artifact
+
+  misc:
+    name: Miscellaneous
+    runs-on: *default-os
+    timeout-minutes: 10 # this step has hung before
+    permissions:
+      contents: read
+      statuses: write
+    if: *pr-or-push
+    steps:
+      - *checkout
+      - *cache
+
+      - name: Trigger deploy docs
+        id: trigger-deploy-docs
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.master_branch)
+        run: |
+          gh workflow run --repo time-rs/time-rs.github.io build-website.yaml
+        env:
+          GH_TOKEN: ${{ secrets.WEBSITE_PUBLISHING }}
+        background: true
+
+      - name: Install nightly toolchain
+        id: nightly-toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+        background: true
+
+      - name: Install stable toolchain
+        id: stable-toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-gnu
+        background: true
+
+      - name: Install cross-compilation dependencies
+        id: cross-compilation-deps
+        run: sudo apt install gcc-mingw-w64
+        background: true
+
+      - name: Install cargo-llvm-cov
+        id: cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+        background: true
+
+      - name: Wait for nightly toolchain to be available
+        wait: [nightly-toolchain]
+
+      - name: Check formatting
+        id: check-formatting
+        run: cargo +nightly fmt --all -- {time,time-macros,time-core}/**/*.rs --check
+        env:
+          RUSTFLAGS: --cfg bench
+
+      - name: Report formatting status
+        if: always() && (github.event_name == 'push') && (steps.check-formatting.conclusion == 'success' || steps.check-formatting.conclusion == 'failure')
+        uses: actions/github-script@v9
+        env:
+          CHECK_NAME: Formatting
+          CONCLUSION: ${{ steps.check-formatting.conclusion }}
+        with:
+          script: |
+            const { reportStatus } = await import('${{ github.workspace }}/.github/scripts/report-status.js')
+            await reportStatus({ github, context })
+
+      - name: Generate documentation
+        id: generate-docs
+        run: cargo +nightly doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: --cfg docsrs
+
+      - name: Report documentation status
+        if: always() && (github.event_name == 'push') && (steps.generate-docs.conclusion == 'success' || steps.generate-docs.conclusion == 'failure')
+        uses: actions/github-script@v9
+        env:
+          CHECK_NAME: Documentation
+          CONCLUSION: ${{ steps.generate-docs.conclusion }}
+        with:
+          script: |
+            const { reportStatus } = await import('${{ github.workspace }}/.github/scripts/report-status.js')
+            await reportStatus({ github, context })
+
+      - name: Wait for stable toolchain to be available
+        wait: [stable-toolchain]
+
+      - name: Run clippy
+        id: run-clippy
+        run: cargo +stable clippy --all-features --all-targets
+        env:
+          RUSTFLAGS: --cfg bench
+
+      - name: Report clippy status
+        if: always() && (github.event_name == 'push') && (steps.run-clippy.conclusion == 'success' || steps.run-clippy.conclusion == 'failure')
+        uses: actions/github-script@v9
+        env:
+          CHECK_NAME: Clippy
+          CONCLUSION: ${{ steps.run-clippy.conclusion }}
+        with:
+          script: |
+            const { reportStatus } = await import('${{ github.workspace }}/.github/scripts/report-status.js')
+            await reportStatus({ github, context })
+
+      - name: Type-check benchmarks
+        id: typecheck-benches
+        run: cargo +stable check -p time --benches --all-features
+        env:
+          RUSTFLAGS: --cfg bench
+
+      - name: Report benchmarks type-check status
+        if: always() && (github.event_name == 'push') && (steps.typecheck-benches.conclusion == 'success' || steps.typecheck-benches.conclusion == 'failure')
+        uses: actions/github-script@v9
+        env:
+          CHECK_NAME: Type-check benchmarks
+          CONCLUSION: ${{ steps.typecheck-benches.conclusion }}
+        with:
+          script: |
+            const { reportStatus } = await import('${{ github.workspace }}/.github/scripts/report-status.js')
+            await reportStatus({ github, context })
+
+      # Test with default feature set to prevent #735 from happening again.
+      - name: Doc test (default features)
+        id: doc-test-default
+        run: cargo +stable test -p time --doc
+
+      - name: Report doc test status
+        if: always() && (github.event_name == 'push') && (steps.doc-test-default.conclusion == 'success' || steps.doc-test-default.conclusion == 'failure')
+        uses: actions/github-script@v9
+        env:
+          CHECK_NAME: Doc tests (default features)
+          CONCLUSION: ${{ steps.doc-test-default.conclusion }}
+        with:
+          script: |
+            const { reportStatus } = await import('${{ github.workspace }}/.github/scripts/report-status.js')
+            await reportStatus({ github, context })
+
+      - name: Wait for cargo-llvm-cov to be available
+        wait: [cargo-llvm-cov]
+
+      - name: Generate coverage report
+        id: generate-coverage
+        run: |
+          cargo +stable llvm-cov clean --workspace
+          cargo +stable llvm-cov test -p time --no-report --all-features
+          cargo +stable llvm-cov report --lcov > lcov.txt
+        env:
+          RUSTFLAGS: --cfg __ui_tests
+
+      - name: Report code coverage status
+        if: always() && (github.event_name == 'push') && (steps.generate-coverage.conclusion == 'success' || steps.generate-coverage.conclusion == 'failure')
+        uses: actions/github-script@v9
+        env:
+          CHECK_NAME: Code coverage
+          CONCLUSION: ${{ steps.generate-coverage.conclusion }}
+        with:
+          script: |
+            const { reportStatus } = await import('${{ github.workspace }}/.github/scripts/report-status.js')
+            await reportStatus({ github, context })
+
+      - name: Upload coverage report
+        id: upload-coverage
+        uses: codecov/codecov-action@v7
+        with:
+          files: ./lcov.txt
+          token: ${{ secrets.CODECOV_TOKEN }}
+        background: true
+
+      - name: Wait for cross-compilation dependencies to be available
+        wait: [cross-compilation-deps]
+
+      # We're testing the linking, so running `cargo check` is insufficient.
+      - name: Cross-build tests
+        id: cross-build-tests
+        run: cargo +stable build -p time --tests --all-features --target x86_64-pc-windows-gnu
+
+      - name: Report cross-compilation status
+        if: always() && (github.event_name == 'push') && (steps.cross-build-tests.conclusion == 'success' || steps.cross-build-tests.conclusion == 'failure')
+        uses: actions/github-script@v9
+        env:
+          CHECK_NAME: Cross-compilation
+          CONCLUSION: ${{ steps.cross-build-tests.conclusion }}
+        with:
+          script: |
+            const { reportStatus } = await import('${{ github.workspace }}/.github/scripts/report-status.js')
+            await reportStatus({ github, context })
+
+      - name: Wait for coverage report upload
+        wait: [upload-coverage]
+
+      - name: Wait for deploy docs
+        wait: [trigger-deploy-docs]
+
+      - name: Report publishing docs status
+        if: always() && (github.event_name == 'push') && (steps.trigger-deploy-docs.conclusion == 'success' || steps.trigger-deploy-docs.conclusion == 'failure')
+        uses: actions/github-script@v9
+        env:
+          CHECK_NAME: Publishing docs
+          CONCLUSION: ${{ steps.trigger-deploy-docs.conclusion }}
+        with:
+          script: |
+            const { reportStatus } = await import('${{ github.workspace }}/.github/scripts/report-status.js')
+            await reportStatus({ github, context })
+
+  final:
+    name: Overall status
+    runs-on: ubuntu-latest
+    needs: [check-targets, test, miri, misc]
+    if: always()
+    steps:
+      - name: Report final build status
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS_JSON" | jq -e '
+            to_entries |
+            map(select(.value.result == "failure" or .value.result == "cancelled")) |
+            length == 0
+          '
