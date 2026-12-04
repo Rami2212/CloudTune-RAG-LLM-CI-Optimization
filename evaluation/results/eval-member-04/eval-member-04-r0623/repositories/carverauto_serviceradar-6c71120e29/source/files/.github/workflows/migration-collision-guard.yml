@@ -1,0 +1,87 @@
+# Parallel pull requests can each add an Ecto migration whose version, module
+# name, or bytes collide only after both merge. BazelCI's manifest check sees
+# the pull request head, so each side stays green and the duplicate breaks
+# every later run. This job merges the pull request with the latest
+# origin/staging and fails in seconds, naming the files.
+#
+# The pull request base is the staging tip the branch was cut from. Fetch
+# origin/staging in the job so a migration that landed on staging after the
+# branch was cut is part of the comparison.
+name: Migration collision guard
+
+on:
+  push:
+    branches:
+      - staging
+    # Docs-only changes skip this workflow. This filter is the docs-only definition in
+    # build/ci/detect_docs_only.py (print it with --print-github-paths);
+    # //build/contracts:docs_only_ci_contract_test fails when the two differ.
+    paths: &docs_only_skip
+      - '**'
+      - '.*'
+      - '.*/**'
+      - '**/.*'
+      - '**/.*/**'
+      - '!CHANGELOG'
+      - '!**/*.md'
+      - '!docs/**'
+      - '!openspec/**'
+      - '**/BUILD'
+      - '**/BUILD.bazel'
+      - '**/*.bzl'
+      - 'docs/lint_placeholder.sh'
+      - 'docs/cosign.pub'
+      - 'docs/sigstore/**'
+      - 'openspec/changes/parallelize-core-integration-tests/benchmark.md'
+      - 'third_party/**'
+      - '**/vendor/**'
+      - 'swift/FieldSurvey/LocalPackages/**'
+      - '**/priv/**'
+      - '**/testdata/**'
+      - 'js/cli/templates/**'
+      - 'go/cmd/wasm-plugins/axis/EXTRACTION_MANIFEST.md'
+      - 'go/cmd/wasm-plugins/opentext-nom/docs/configuration.md'
+      - 'demo/README.md'
+      - 'k8s/starrocks/README.md'
+  pull_request:
+    paths: *docs_only_skip
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  migration-collisions:
+    name: Migration collisions
+    runs-on: arc-runner-set
+    steps:
+      # The pull request head, not GitHub's synthetic merge commit. merge-tree
+      # below applies latest staging itself. fetch-depth 0 so both parents of a
+      # staging merge commit are present when this runs on push.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v5.0.1
+        with:
+          # Blobless: full commit history (the merge base and commit ranges this
+          # job needs) without downloading every file version up front, which
+          # made a full clone of this repository take five to six minutes.
+          # Blobs for the files the job actually reads are fetched on demand.
+          fetch-depth: 0
+          filter: blob:none
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      # Run the checker as it exists on latest staging, not from the pull
+      # request head. A branch cut before the checker landed has no copy, and
+      # one cut later may carry a stale copy.
+      - name: Check migrations against latest staging
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin staging
+          checker="$RUNNER_TEMP/migration_collision.py"
+          git show origin/staging:build/migration_collision/migration_collision.py > "$checker"
+          python3 "$checker" \
+            --repo "$GITHUB_WORKSPACE" \
+            --base origin/staging \
+            --head HEAD

@@ -1,0 +1,354 @@
+name: Deploy Infrastructure
+
+on:
+  workflow_call:
+    inputs:
+      azure_environment:
+        required: true
+        type: string
+      cluster_location_acronym:
+        required: true
+        type: string
+      service_principal_id:
+        required: true
+        type: string
+      subscription_id:
+        required: true
+        type: string
+      tenant_id:
+        required: true
+        type: string
+      unique_prefix:
+        required: true
+        type: string
+      shared_location:
+        required: true
+        type: string
+      cluster_location:
+        required: true
+        type: string
+      domain_name:
+        required: true
+        type: string
+      back_office_domain_name:
+        required: false
+        type: string
+        default: "-"
+      back_office_entra_client_id:
+        required: true
+        type: string
+      back_office_admins_group_id:
+        required: false
+        type: string
+        default: "-"
+      postgres_admin_object_id:
+        required: true
+        type: string
+      production_service_principal_object_id:
+        required: false
+        type: string
+        default: "-"
+
+concurrency:
+  group: ${{ inputs.unique_prefix }}-${{ inputs.azure_environment }}-infrastructure
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    outputs:
+      should_deploy: ${{ steps.determine_deployment.outputs.should_deploy }}
+    steps:
+      - name: Determine Deployment Conditions # For production: only deploy from main branch, but for staging also deploy from pull requests with 'Deploy to Staging' label
+        id: determine_deployment
+        run: |
+          if [[ "${{ inputs.azure_environment }}" == "prod" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+            should_deploy="true"
+          elif [[ "${{ inputs.azure_environment }}" == "stage" && ("${{ github.ref }}" == "refs/heads/main" || "${{ contains(github.event.pull_request.labels.*.name, 'Deploy to Staging') }}" == "true") ]]; then
+            should_deploy="true"
+          else
+            should_deploy="false"
+          fi
+          echo "should_deploy=$should_deploy" >> $GITHUB_OUTPUT
+
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Install Bicep CLI
+        run: |
+          curl -Lo bicep https://github.com/Azure/bicep/releases/latest/download/bicep-linux-x64 &&
+          chmod +x ./bicep &&
+          sudo mv ./bicep /usr/local/bin/bicep &&
+          bicep --version
+
+      - name: Login to Azure
+        uses: azure/login@v3
+        with:
+          client-id: ${{ inputs.service_principal_id }}
+          tenant-id: ${{ inputs.tenant_id }}
+          subscription-id: ${{ inputs.subscription_id }}
+
+      - name: Plan Shared Environment Resources
+        run: bash ./cloud-infrastructure/environment/deploy-environment.sh ${{ inputs.unique_prefix }} ${{ inputs.azure_environment }} ${{ inputs.shared_location }} ${{ inputs.production_service_principal_object_id }} --plan
+
+      - name: Detect Email Custom Domain Verification
+        if: ${{ inputs.domain_name != '' && inputs.domain_name != '-' }}
+        run: |
+          # Auto-detect whether the email custom domain (eTLD+1 of domain_name) is fully verified in
+          # Azure Communication Services. If yes, export USE_CUSTOM_EMAIL_DOMAIN=true to $GITHUB_ENV
+          # so the next step (Plan Cluster Resources) inherits it; the bicepparam reads the env var
+          # and the Bicep links the CustomerManaged domain + flips SENDER_EMAIL_ADDRESS to no-reply@<apex>.
+          # When not verified (or when the resource does not exist yet on the very first deploy), the
+          # env var stays unset, deploy-cluster.sh defaults it to false, the link is skipped, and mail
+          # keeps flowing on the AzureManaged sender. This means there is no operator toggle to flip:
+          # add DNS, verification completes, the next deploy auto-flips the sender.
+          CLUSTER_RESOURCE_GROUP_NAME="${{ inputs.unique_prefix }}-${{ inputs.azure_environment }}-${{ inputs.cluster_location_acronym }}"
+          email_domain_name=$(echo "${{ inputs.domain_name }}" | awk -F. '{ if (NF >= 2) print $(NF-1)"."$NF; else print $0 }')
+
+          az extension add --name communication --allow-preview true --only-show-errors 2>/dev/null || true
+          email_domain_details=$(az communication email domain show --name "$email_domain_name" --email-service-name $CLUSTER_RESOURCE_GROUP_NAME --resource-group $CLUSTER_RESOURCE_GROUP_NAME -o json 2>/dev/null || echo "")
+
+          if [[ -n "$email_domain_details" ]] && echo "$email_domain_details" | jq empty 2>/dev/null; then
+            domain_status=$(echo "$email_domain_details" | jq -r '.verificationStates.Domain.status // "NotStarted"')
+            spf_status=$(echo "$email_domain_details" | jq -r '.verificationStates.SPF.status // "NotStarted"')
+            dkim_status=$(echo "$email_domain_details" | jq -r '.verificationStates.DKIM.status // "NotStarted"')
+            dkim2_status=$(echo "$email_domain_details" | jq -r '.verificationStates.DKIM2.status // "NotStarted"')
+
+            if [[ "$domain_status" == "Verified" ]] && [[ "$spf_status" == "Verified" ]] && [[ "$dkim_status" == "Verified" ]] && [[ "$dkim2_status" == "Verified" ]]; then
+              echo "USE_CUSTOM_EMAIL_DOMAIN=true" >> $GITHUB_ENV
+              echo "$(date +"%Y-%m-%dT%H:%M:%S") Email custom domain '$email_domain_name' is verified - sender will be no-reply@$email_domain_name."
+            fi
+          fi
+
+      - name: Plan Cluster Resources
+        id: deploy_cluster
+        env:
+          POSTGRES_ADMIN_OBJECT_ID: ${{ inputs.postgres_admin_object_id }}
+          BACK_OFFICE_ENTRA_CLIENT_ID: ${{ inputs.back_office_entra_client_id }}
+          BACK_OFFICE_ADMINS_GROUP_ID: ${{ inputs.back_office_admins_group_id }}
+          GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          STRIPE_PUBLISHABLE_KEY: ${{ vars.STRIPE_PUBLISHABLE_KEY }}
+          STRIPE_API_KEY: ${{ secrets.STRIPE_API_KEY }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
+        run: bash ./cloud-infrastructure/cluster/deploy-cluster.sh ${{ inputs.unique_prefix }} ${{ inputs.azure_environment }} ${{ inputs.cluster_location }} ${{ inputs.cluster_location_acronym }} ${{ inputs.postgres_admin_object_id }} "${{ inputs.domain_name }}" "${{ inputs.back_office_domain_name || '-' }}" --plan
+
+      - name: Show DNS Configuration
+        if: ${{ inputs.domain_name != '' && inputs.domain_name != '-' }}
+        run: |
+          CLUSTER_RESOURCE_GROUP_NAME="${{ inputs.unique_prefix }}-${{ inputs.azure_environment }}-${{ inputs.cluster_location_acronym }}"
+
+          # Try to get the Container Apps Environment details
+          env_details=$(az containerapp env show --name $CLUSTER_RESOURCE_GROUP_NAME --resource-group $CLUSTER_RESOURCE_GROUP_NAME 2>&1 || echo "")
+
+          if [[ "$env_details" != "" ]] && [[ "$env_details" != *"ResourceNotFound"* ]] && [[ "$env_details" != *"ResourceGroupNotFound"* ]]; then
+            custom_domain_verification_id=$(echo "$env_details" | jq -r '.properties.customDomainConfiguration.customDomainVerificationId')
+            default_domain=$(echo "$env_details" | jq -r '.properties.defaultDomain')
+
+            # Check if app-gateway already has the custom domain configured
+            app_gateway_details=$(az containerapp show --name app-gateway --resource-group $CLUSTER_RESOURCE_GROUP_NAME 2>&1 || echo "")
+            custom_domains=$(echo "$app_gateway_details" | jq -r '.properties.configuration.ingress.customDomains // []')
+
+            if [[ "$custom_domains" != "[]" ]] && [[ "$custom_domains" != "null" ]]; then
+              echo "$(date +"%Y-%m-%dT%H:%M:%S") Custom domain '${{ inputs.domain_name }}' is already configured correctly."
+            else
+              echo "$(date +"%Y-%m-%dT%H:%M:%S") Please add the following DNS entries and then retry:"
+              echo "- A TXT record with the name 'asuid.${{ inputs.domain_name }}' and the value '$custom_domain_verification_id'."
+              echo "- A CNAME record with the Host name '${{ inputs.domain_name }}' that points to address 'app-gateway.$default_domain'."
+            fi
+
+            if [[ "${{ inputs.back_office_domain_name }}" != "" ]] && [[ "${{ inputs.back_office_domain_name }}" != "-" ]]; then
+              # Check if back-office already has the back-office custom domain configured
+              back_office_details=$(az containerapp show --name back-office --resource-group $CLUSTER_RESOURCE_GROUP_NAME 2>&1 || echo "")
+
+              if [[ "$back_office_details" != "" ]] && [[ "$back_office_details" != *"ResourceNotFound"* ]] && [[ "$back_office_details" != *"ResourceGroupNotFound"* ]]; then
+                back_office_custom_domains=$(echo "$back_office_details" | jq -r '.properties.configuration.ingress.customDomains // []')
+              else
+                back_office_custom_domains="[]"
+              fi
+
+              if [[ "$back_office_custom_domains" != "[]" ]] && [[ "$back_office_custom_domains" != "null" ]]; then
+                echo "$(date +"%Y-%m-%dT%H:%M:%S") Custom domain '${{ inputs.back_office_domain_name }}' is already configured correctly on back-office."
+              else
+                echo "$(date +"%Y-%m-%dT%H:%M:%S") Please add the following DNS entries for the back-office hostname and then retry:"
+                echo "- A TXT record with the name 'asuid.${{ inputs.back_office_domain_name }}' and the value '$custom_domain_verification_id'."
+                echo "- A CNAME record with the Host name '${{ inputs.back_office_domain_name }}' that points to address 'back-office.$default_domain'."
+              fi
+            fi
+
+            # Email custom domain DNS. Derived from domain_name as its eTLD+1 (apex) - cluster ingress
+            # is typically a CNAME and DNS forbids TXT/other records at the same name as a CNAME
+            # (RFC 1034); the apex of a domain cannot be a CNAME, so SPF/DKIM records work there. The
+            # awk derivation takes the last two parts of the host (correct for .net, .com, .io; wrong
+            # for multi-part public suffixes like .co.uk - revisit if that ever applies).
+            # Skip silently when the resource does not exist yet, report "configured correctly" once
+            # fully Verified, and only print the records (and kick verification, idempotent) while
+            # there is real work to do. The communication extension is in preview and emits a stderr
+            # banner on every call, so we discard stderr and validate captured stdout is JSON.
+            email_domain_name=$(echo "${{ inputs.domain_name }}" | awk -F. '{ if (NF >= 2) print $(NF-1)"."$NF; else print $0 }')
+            az extension add --name communication --allow-preview true --only-show-errors 2>/dev/null || true
+            email_domain_details=$(az communication email domain show --name "$email_domain_name" --email-service-name $CLUSTER_RESOURCE_GROUP_NAME --resource-group $CLUSTER_RESOURCE_GROUP_NAME -o json 2>/dev/null || echo "")
+
+            if [[ -n "$email_domain_details" ]] && echo "$email_domain_details" | jq empty 2>/dev/null; then
+              domain_status=$(echo "$email_domain_details" | jq -r '.verificationStates.Domain.status // "NotStarted"')
+              spf_status=$(echo "$email_domain_details" | jq -r '.verificationStates.SPF.status // "NotStarted"')
+              dkim_status=$(echo "$email_domain_details" | jq -r '.verificationStates.DKIM.status // "NotStarted"')
+              dkim2_status=$(echo "$email_domain_details" | jq -r '.verificationStates.DKIM2.status // "NotStarted"')
+
+              if [[ "$domain_status" == "Verified" ]] && [[ "$spf_status" == "Verified" ]] && [[ "$dkim_status" == "Verified" ]] && [[ "$dkim2_status" == "Verified" ]]; then
+                echo "$(date +"%Y-%m-%dT%H:%M:%S") Email custom domain '$email_domain_name' is already configured correctly. Sender 'no-reply@$email_domain_name' is active."
+              else
+                # Verification does not auto-start when DNS records appear; kick it on every relevant
+                # type. Idempotent. Domain ownership must be kicked too - without this call, Azure
+                # leaves it in NotStarted forever even after the ms-domain-verification TXT is in DNS.
+                for verification_type in Domain SPF DKIM DKIM2; do
+                  current_status=$(echo "$email_domain_details" | jq -r --arg t "$verification_type" '.verificationStates[$t].status // "NotStarted"')
+                  if [[ "$current_status" == "NotStarted" ]] || [[ "$current_status" == "VerificationFailed" ]] || [[ "$current_status" == "CancellationRequested" ]]; then
+                    az communication email domain initiate-verification --domain-name "$email_domain_name" --email-service-name $CLUSTER_RESOURCE_GROUP_NAME --resource-group $CLUSTER_RESOURCE_GROUP_NAME --verification-type "$verification_type" --only-show-errors 1>/dev/null 2>&1 || true
+                  fi
+                done
+
+                # Red ANSI on the headline so the records jump out in the log; the records themselves
+                # stay plain so they are easy to copy. The final ::error:: directive is a GitHub Actions
+                # workflow command - it surfaces a red annotation in the workflow summary and on any PR
+                # check, not only inline.
+                # Azure returns absolute names for apex records (Domain TXT, SPF TXT) and relative names
+                # for subdomain records (DKIM CNAMEs). DNS UIs (Microsoft 365, Azure DNS, Cloudflare,
+                # Route 53, ...) want "@" as shorthand for the apex - typing the literal full domain
+                # often causes the panel to append the zone again (e.g., "example.com" becomes
+                # "example.com.example.com"). Translate apex hits to "@" so the
+                # operator can paste verbatim into M365's DNS panel.
+                normalize_name() {
+                  if [[ "$1" == "$email_domain_name" ]]; then echo "@"; else echo "$1"; fi
+                }
+
+                echo -e "$(date +"%Y-%m-%dT%H:%M:%S") \033[0;31mPlease add the following DNS entries for the email custom domain and then retry:\033[0m"
+                domain_record_name=$(echo "$email_domain_details" | jq -r '.verificationRecords.Domain.name // ""')
+                domain_record_value=$(echo "$email_domain_details" | jq -r '.verificationRecords.Domain.value // ""')
+                if [[ -n "$domain_record_name" ]]; then echo "- A TXT record with the name '$(normalize_name "$domain_record_name")' (apex of '$email_domain_name') and the value '$domain_record_value' (Domain ownership). This is a separate TXT record - it coexists alongside any existing SPF or other TXT records at the same name."; fi
+                spf_record_name=$(echo "$email_domain_details" | jq -r '.verificationRecords.SPF.name // ""')
+                spf_record_value=$(echo "$email_domain_details" | jq -r '.verificationRecords.SPF.value // ""')
+                if [[ -n "$spf_record_name" ]]; then echo "- A TXT record with the name '$(normalize_name "$spf_record_name")' (apex of '$email_domain_name') and the value '$spf_record_value' (SPF). If a TXT record with this exact value already exists at this name (e.g., from Microsoft 365), no action is needed; if a different SPF value exists, merge the includes so only one SPF record remains."; fi
+                dkim_record_name=$(echo "$email_domain_details" | jq -r '.verificationRecords.DKIM.name // ""')
+                dkim_record_value=$(echo "$email_domain_details" | jq -r '.verificationRecords.DKIM.value // ""')
+                if [[ -n "$dkim_record_name" ]]; then echo "- A CNAME record with the Host name '$dkim_record_name' that points to address '$dkim_record_value' (DKIM selector1)."; fi
+                dkim2_record_name=$(echo "$email_domain_details" | jq -r '.verificationRecords.DKIM2.name // ""')
+                dkim2_record_value=$(echo "$email_domain_details" | jq -r '.verificationRecords.DKIM2.value // ""')
+                if [[ -n "$dkim2_record_name" ]]; then echo "- A CNAME record with the Host name '$dkim2_record_name' that points to address '$dkim2_record_value' (DKIM selector2)."; fi
+
+                # Fail the plan when the email custom domain exists but verification is incomplete.
+                # Letting plan succeed sends the operator into a multi-cycle loop where the apply
+                # eventually links the domain (once verified by a later run) but each interim deploy
+                # silently runs without the desired sender. Surfacing the records and failing now is
+                # cheaper than a 30-minute cycle each iteration.
+                echo "::error::Email custom domain '$email_domain_name' verification is incomplete. Add the DNS records above and re-run this workflow."
+                exit 1
+              fi
+            else
+              # Mirror the cluster-ingress style "checked but no work to confirm" hint so the operator
+              # sees the email check ran. The customer-managed domain only exists after the first apply
+              # with this domain configured; a follow-up workflow run will surface the records.
+              echo "$(date +"%Y-%m-%dT%H:%M:%S") Email custom domain '$email_domain_name' is not yet provisioned in Azure Communication Services. Re-run this workflow after the next apply completes."
+            fi
+          else
+            echo "$(date +"%Y-%m-%dT%H:%M:%S") DNS configuration instructions will be shown after the Container Apps Environment is created."
+          fi
+
+  deploy:
+    name: Deploy
+    if: ${{ needs.plan.outputs.should_deploy == 'true' }}
+    needs: plan
+    environment: ${{ github.event_name != 'pull_request' && (inputs.azure_environment == 'prod' && 'production' || 'staging') || '' }}
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Install Bicep CLI
+        run: |
+          curl -Lo bicep https://github.com/Azure/bicep/releases/latest/download/bicep-linux-x64 &&
+          chmod +x ./bicep &&
+          sudo mv ./bicep /usr/local/bin/bicep &&
+          bicep --version
+
+      - name: Login to Azure
+        uses: azure/login@v3
+        with:
+          client-id: ${{ inputs.service_principal_id }}
+          tenant-id: ${{ inputs.tenant_id }}
+          subscription-id: ${{ inputs.subscription_id }}
+
+      - name: Deploy Shared Environment Resources
+        run: bash ./cloud-infrastructure/environment/deploy-environment.sh ${{ inputs.unique_prefix }} ${{ inputs.azure_environment }} ${{ inputs.shared_location }} ${{ inputs.production_service_principal_object_id }} --apply
+
+      - name: Detect Email Custom Domain Verification
+        if: ${{ inputs.domain_name != '' && inputs.domain_name != '-' }}
+        run: |
+          # Mirror of the plan job's auto-detect step. Re-queries verification because $GITHUB_ENV does
+          # not cross job boundaries; the second az call is cheap. When verified, exports
+          # USE_CUSTOM_EMAIL_DOMAIN=true so the apply links the CustomerManaged domain and the next
+          # account-api/main-api revision picks up the new sender.
+          CLUSTER_RESOURCE_GROUP_NAME="${{ inputs.unique_prefix }}-${{ inputs.azure_environment }}-${{ inputs.cluster_location_acronym }}"
+          email_domain_name=$(echo "${{ inputs.domain_name }}" | awk -F. '{ if (NF >= 2) print $(NF-1)"."$NF; else print $0 }')
+
+          az extension add --name communication --allow-preview true --only-show-errors 2>/dev/null || true
+          email_domain_details=$(az communication email domain show --name "$email_domain_name" --email-service-name $CLUSTER_RESOURCE_GROUP_NAME --resource-group $CLUSTER_RESOURCE_GROUP_NAME -o json 2>/dev/null || echo "")
+
+          if [[ -n "$email_domain_details" ]] && echo "$email_domain_details" | jq empty 2>/dev/null; then
+            domain_status=$(echo "$email_domain_details" | jq -r '.verificationStates.Domain.status // "NotStarted"')
+            spf_status=$(echo "$email_domain_details" | jq -r '.verificationStates.SPF.status // "NotStarted"')
+            dkim_status=$(echo "$email_domain_details" | jq -r '.verificationStates.DKIM.status // "NotStarted"')
+            dkim2_status=$(echo "$email_domain_details" | jq -r '.verificationStates.DKIM2.status // "NotStarted"')
+
+            if [[ "$domain_status" == "Verified" ]] && [[ "$spf_status" == "Verified" ]] && [[ "$dkim_status" == "Verified" ]] && [[ "$dkim2_status" == "Verified" ]]; then
+              echo "USE_CUSTOM_EMAIL_DOMAIN=true" >> $GITHUB_ENV
+              echo "$(date +"%Y-%m-%dT%H:%M:%S") Email custom domain '$email_domain_name' is verified - linking the CustomerManaged domain and flipping the sender."
+            fi
+          fi
+
+      - name: Deploy Cluster Resources
+        id: deploy_cluster
+        env:
+          POSTGRES_ADMIN_OBJECT_ID: ${{ inputs.postgres_admin_object_id }}
+          BACK_OFFICE_ENTRA_CLIENT_ID: ${{ inputs.back_office_entra_client_id }}
+          BACK_OFFICE_ADMINS_GROUP_ID: ${{ inputs.back_office_admins_group_id }}
+          GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          STRIPE_PUBLISHABLE_KEY: ${{ vars.STRIPE_PUBLISHABLE_KEY }}
+          STRIPE_API_KEY: ${{ secrets.STRIPE_API_KEY }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
+        run: bash ./cloud-infrastructure/cluster/deploy-cluster.sh ${{ inputs.unique_prefix }} ${{ inputs.azure_environment }} ${{ inputs.cluster_location }} ${{ inputs.cluster_location_acronym }} ${{ inputs.postgres_admin_object_id }} "${{ inputs.domain_name }}" "${{ inputs.back_office_domain_name || '-' }}" --apply
+
+      - name: Refresh Azure Tokens # The previous step may take a while, so we refresh the token to avoid timeouts
+        uses: azure/login@v3
+        with:
+          client-id: ${{ inputs.service_principal_id }}
+          tenant-id: ${{ inputs.tenant_id }}
+          subscription-id: ${{ inputs.subscription_id }}
+
+      - name: Install PostgreSQL Client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Open Firewall
+        working-directory: cloud-infrastructure/cluster
+        env:
+          CLUSTER_RESOURCE_GROUP_NAME: ${{ vars.UNIQUE_PREFIX }}-${{ inputs.azure_environment }}-${{ inputs.cluster_location_acronym }}
+          POSTGRES_SERVER_NAME: ${{ vars.UNIQUE_PREFIX }}-${{ inputs.azure_environment }}-${{ inputs.cluster_location_acronym }}
+          DATABASE_NAME: permissions
+        run: bash ./firewall.sh open
+
+      - name: Grant Database Permissions
+        run: |
+          bash ./cloud-infrastructure/cluster/grant-database-permissions.sh ${{ inputs.unique_prefix }} ${{ inputs.azure_environment }} ${{ inputs.cluster_location_acronym }} 'account' ${{ steps.deploy_cluster.outputs.ACCOUNT_IDENTITY_CLIENT_ID }}
+          bash ./cloud-infrastructure/cluster/grant-database-permissions.sh ${{ inputs.unique_prefix }} ${{ inputs.azure_environment }} ${{ inputs.cluster_location_acronym }} 'main' ${{ steps.deploy_cluster.outputs.MAIN_IDENTITY_CLIENT_ID }}
+
+      - name: Close Firewall
+        if: always()
+        working-directory: cloud-infrastructure/cluster
+        env:
+          CLUSTER_RESOURCE_GROUP_NAME: ${{ vars.UNIQUE_PREFIX }}-${{ inputs.azure_environment }}-${{ inputs.cluster_location_acronym }}
+          POSTGRES_SERVER_NAME: ${{ vars.UNIQUE_PREFIX }}-${{ inputs.azure_environment }}-${{ inputs.cluster_location_acronym }}
+          DATABASE_NAME: permissions
+        run: bash ./firewall.sh close
