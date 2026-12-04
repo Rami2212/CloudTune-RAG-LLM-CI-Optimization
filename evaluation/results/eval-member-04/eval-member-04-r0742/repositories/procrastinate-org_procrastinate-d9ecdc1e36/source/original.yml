@@ -1,0 +1,274 @@
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches:
+      - "main"
+    tags:
+      - "*"
+
+env:
+  UV_FROZEN: "true"
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    name: Supported versions
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.versions.outputs.matrix }}
+      postgres: ${{ steps.versions.outputs.postgres }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Compute the test matrix
+        id: versions
+        run: uv run --script .github/supported_versions.py github-outputs >> "$GITHUB_OUTPUT"
+
+  tests:
+    needs: [versions]
+    strategy:
+      matrix: ${{ fromJSON(needs.versions.outputs.matrix) }}
+
+    name: "py${{ matrix.python-version }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres-version }}
+        # Set health checks to wait until postgres has started
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Fetch all history for the current branch, needed for checking migrations
+          persist-credentials: false
+
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: false
+
+      - name: Run tests
+        run: uv run --no-group docs $TEST_GROUPS pytest --cov=procrastinate --cov-branch
+        env:
+          TEST_GROUPS: ${{ matrix.groups }}
+          COVERAGE_FILE: ".coverage.${{ matrix.python-version }}"
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+          PY_COLORS: 1
+
+      - name: Store coverage file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.python-version }}
+          path: .coverage.${{ matrix.python-version }}
+          include-hidden-files: true
+
+  # The required check: the test jobs' names change with the supported versions.
+  tests-passed:
+    name: Tests passed
+    if: always()
+    needs: [tests]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the test jobs' result
+        run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.tests.result }}
+
+  acceptance-tests:
+    strategy:
+      matrix:
+        mode:
+          - "current_version_without_post_migration"
+          - "stable_version_without_post_migration"
+
+    name: "e2e ${{ matrix.mode }}"
+    needs: [versions]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:${{ needs.versions.outputs.postgres }}
+        # Set health checks to wait until postgres has started
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Get latest tag
+        id: get-latest-tag
+        run: gh release list --limit 1 --json tagName --jq '"latest_tag="+.[0].tagName' >> $GITHUB_OUTPUT
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run tests
+        run: uv run --only-group migration_test nox -s ${{ matrix.mode }}
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+          LATEST_TAG: ${{ steps.get-latest-tag.outputs.latest_tag }}
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Install deps
+        run: uv sync
+
+      - name: Run prek
+        run: uv run --group dev prek run --all-files
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    needs: [tests]
+    concurrency:
+      group: coverage-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      pull-requests: write # Publish the coverage comment, and edit it on later runs
+      contents: write # Push the coverage data to the data branch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+
+      - name: Display coverage
+        uses: ewjoachim/python-coverage-comment-action@281cb0dcb5b15d4773037d51873558fddc5a7df8 # v4.7
+        with:
+          MERGE_COVERAGE_FILES: true
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Store Pull Request comment to be posted
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-coverage-comment-action
+          path: python-coverage-comment-action.txt
+
+  benchmark:
+    name: Benchmark
+    needs: [versions]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      deployments: write
+      contents: write
+
+    services:
+      postgres:
+        image: postgres:${{ needs.versions.outputs.postgres }}
+        # Set health checks to wait until postgres has started
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Run benchmarks
+        run: uv run pytest -m "benchmark" --benchmark-json output.json
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+
+      - name: Store benchmark result
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          name: Procrastinate Benchmarks
+          tool: "pytest"
+          output-file-path: output.json
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+
+  publish:
+    name: Publish package to PyPI
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+    needs:
+      - tests
+      - acceptance-tests
+      - lint
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-tags: true
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Build wheel & sdist
+        run: pipx run uv build
+
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
