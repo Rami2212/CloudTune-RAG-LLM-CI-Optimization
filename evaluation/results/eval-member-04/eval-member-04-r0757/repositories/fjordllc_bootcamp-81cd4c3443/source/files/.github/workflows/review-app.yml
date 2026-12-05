@@ -1,0 +1,164 @@
+name: Review App
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+concurrency:
+  group: review-app-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+jobs:
+  deploy:
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      SERVICE_NAME: bootcamp-pr-${{ github.event.pull_request.number }}
+      DB_NAME: bootcamp_pr_${{ github.event.pull_request.number }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/335091307227/locations/global/workloadIdentityPools/github-actions/providers/github-actions-provider
+          service_account: actions-cloud-run-deploy@bootcamp-224405.iam.gserviceaccount.com
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy Review App via Cloud Build
+        env:
+          REVIEW_DB_PASS: ${{ secrets.REVIEW_DB_PASS }}
+          RAILS_MASTER_KEY: ${{ secrets.RAILS_MASTER_KEY }}
+          REVIEW_GOOGLE_CREDENTIALS: ${{ secrets.REVIEW_GOOGLE_CREDENTIALS }}
+          REVIEW_BASIC_AUTH_PASSWORD: ${{ secrets.REVIEW_BASIC_AUTH_PASSWORD }}
+          RECAPTCHA_SITE_KEY: ${{ secrets.RECAPTCHA_SITE_KEY }}
+          RECAPTCHA_SECRET_KEY: ${{ secrets.RECAPTCHA_SECRET_KEY }}
+          REVIEW_MISSION_CONTROL_PASSWORD: ${{ secrets.REVIEW_MISSION_CONTROL_PASSWORD }}
+          REVIEW_OPEN_AI_ACCESS_TOKEN: ${{ secrets.REVIEW_OPEN_AI_ACCESS_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REVIEW_GITHUB_KEY: ${{ secrets.REVIEW_GITHUB_KEY }}
+          REVIEW_GITHUB_SECRET: ${{ secrets.REVIEW_GITHUB_SECRET }}
+          REVIEW_STRIPE_PUBLIC_KEY: ${{ secrets.REVIEW_STRIPE_PUBLIC_KEY }}
+          REVIEW_STRIPE_SECRET_KEY: ${{ secrets.REVIEW_STRIPE_SECRET_KEY }}
+          REVIEW_POSTMARK_API_TOKEN: ${{ secrets.REVIEW_POSTMARK_API_TOKEN }}
+        run: |
+          # 同一PRの実行中ビルドをキャンセル（race condition防止）
+          echo "Cancelling any running builds for PR ${PR_NUMBER}..."
+          RUNNING_BUILDS=$(gcloud builds list \
+            --project=bootcamp-224405 \
+            --region=asia-northeast1 \
+            --filter="substitutions._PR_NUMBER=${PR_NUMBER} AND (status=QUEUED OR status=WORKING)" \
+            --format="value(id)" 2>/dev/null || true)
+          for BID in $RUNNING_BUILDS; do
+            echo "Cancelling build: $BID"
+            if ! gcloud builds cancel "$BID" \
+              --project=bootcamp-224405 \
+              --region=asia-northeast1 \
+              --quiet 2>/dev/null; then
+              echo "Skipping build cancellation: $BID"
+            fi
+          done
+
+          # Cloud Buildを非同期で開始（ログストリーミング権限問題を回避）
+          set +e
+          BUILD_OUTPUT=$(gcloud builds submit \
+            --config=.cloudbuild/cloudbuild-review.yaml \
+            --substitutions="_PR_NUMBER=${PR_NUMBER},_SERVICE_NAME=${SERVICE_NAME},_DB_NAME=${DB_NAME},_CLOUD_SQL_HOST=bootcamp-224405:asia-northeast1:bootcamp,_DB_USER=review,_DB_PASS=${REVIEW_DB_PASS},_RAILS_MASTER_KEY=${RAILS_MASTER_KEY},_APP_HOST_NAME=${SERVICE_NAME}-335091307227.asia-northeast1.run.app,_CLOUD_RUN_HOST_NAME=${SERVICE_NAME}-335091307227.asia-northeast1.run.app,_GOOGLE_CREDENTIALS=${REVIEW_GOOGLE_CREDENTIALS},_GCS_BUCKET=bootcamp-fjord-jp-review,_TOKEN=review-token-pr-${PR_NUMBER},_BASIC_AUTH_USER=fjord,_BASIC_AUTH_PASSWORD=${REVIEW_BASIC_AUTH_PASSWORD},_RECAPTCHA_SITE_KEY=${RECAPTCHA_SITE_KEY},_RECAPTCHA_SECRET_KEY=${RECAPTCHA_SECRET_KEY},_MISSION_CONTROL_USERNAME=fjord,_MISSION_CONTROL_PASSWORD=${REVIEW_MISSION_CONTROL_PASSWORD},_OPEN_AI_ACCESS_TOKEN=${REVIEW_OPEN_AI_ACCESS_TOKEN},_ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY},_GITHUB_KEY=${REVIEW_GITHUB_KEY},_GITHUB_SECRET=${REVIEW_GITHUB_SECRET},_STRIPE_PUBLIC_KEY=${REVIEW_STRIPE_PUBLIC_KEY},_STRIPE_SECRET_KEY=${REVIEW_STRIPE_SECRET_KEY},_POSTMARK_API_TOKEN=${REVIEW_POSTMARK_API_TOKEN},_MEMORY=2G" \
+            --project=bootcamp-224405 \
+            --region=asia-northeast1 \
+            --async \
+            --quiet 2>&1)
+          SUBMIT_STATUS=$?
+          set -e
+
+          echo "$BUILD_OUTPUT"
+          if [ "$SUBMIT_STATUS" -ne 0 ]; then
+            echo "Failed to submit Cloud Build"
+            exit "$SUBMIT_STATUS"
+          fi
+          BUILD_ID=$(echo "$BUILD_OUTPUT" | grep -oP '(?<=builds/)[a-f0-9-]+')
+          if [ -z "$BUILD_ID" ]; then
+            echo "Failed to extract Build ID from output"
+            exit 1
+          fi
+          echo "Build ID: $BUILD_ID"
+
+          # ビルド完了をポーリングで待つ（最大60分、30秒間隔）
+          for i in $(seq 1 120); do
+            echo "[$i] Checking Cloud Build"
+            if python3 .cloudbuild/review-cloud-build-status "$BUILD_ID"; then
+              echo "Build succeeded!"
+              exit 0
+            else
+              POLL_STATUS=$?
+              if [ "$POLL_STATUS" -ne 3 ]; then
+                exit "$POLL_STATUS"
+              fi
+            fi
+            sleep 30
+          done
+          echo "Timeout waiting for build"
+          exit 1
+
+      - name: Get Review App URL and fix host authorization
+        id: url
+        run: |
+          URL=$(gcloud run services describe ${SERVICE_NAME} \
+            --region=asia-northeast1 \
+            --project=bootcamp-224405 \
+            --format='value(status.url)')
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
+          HOSTNAME=$(echo "$URL" | sed 's|https://||')
+          echo "Updating APP_HOST_NAME and CLOUD_RUN_HOST_NAME to: $HOSTNAME"
+          gcloud run services update ${SERVICE_NAME} \
+            --region=asia-northeast1 \
+            --project=bootcamp-224405 \
+            --update-env-vars="APP_HOST_NAME=${HOSTNAME},CLOUD_RUN_HOST_NAME=${HOSTNAME}" \
+            --quiet
+
+      - name: Add Review App URL to PR description
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const url = '${{ steps.url.outputs.url }}';
+            const startMarker = '<!-- review-app-url:start -->';
+            const endMarker = '<!-- review-app-url:end -->';
+            const section = [
+              startMarker,
+              '## Review App',
+              '',
+              `- URL: ${url}`,
+              '- Basic認証: fjord / (ステージングと同じ)',
+              '- PR更新時に自動で再デプロイされます。',
+              endMarker,
+            ].join('\n');
+
+            const { data: pullRequest } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+            });
+
+            const currentBody = pullRequest.body || '';
+            const pattern = new RegExp(`${startMarker}[\\s\\S]*?${endMarker}`);
+            const body = pattern.test(currentBody)
+              ? currentBody.replace(pattern, section)
+              : `${currentBody.trimEnd()}\n\n${section}`.trimStart();
+
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+              body,
+            });
