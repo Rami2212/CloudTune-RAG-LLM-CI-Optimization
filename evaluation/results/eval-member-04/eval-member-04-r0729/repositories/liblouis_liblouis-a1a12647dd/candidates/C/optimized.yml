@@ -1,0 +1,107 @@
+name: Cross-compile with mingw
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ master ]
+    paths:
+      - '**.h'
+      - '**.c'
+      - 'liblouis/liblouis/liblouis.h.in'
+  pull_request:
+    branches: [ master ]
+    paths:
+      - '**.h'
+      - '**.c'
+      - 'liblouis/liblouis/liblouis.h.in'
+
+env:
+  LIBYAML_VERSION: 0.1.4
+
+jobs:
+  build:
+    name: Build for win64
+
+    runs-on: ubuntu-22.04
+    env:
+      HOST: x86_64-w64-mingw32
+      PREFIX: /tmp/build/win64
+
+    steps:
+    - name: Harden Runner
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      with:
+        egress-policy: audit # TODO: change to 'egress-policy: block' after couple of runs
+
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+    - name: Install dependencies
+      run: sudo apt-get update -qq && sudo apt-get install -y autoconf automake curl libtool make mingw-w64 pkg-config texinfo wine64 zip patch jq
+    - name: Cache libyaml build
+      id: cache-libyaml
+      uses: actions/cache@v4
+      with:
+        path: /tmp/build/win64
+        key: ${{ runner.os }}-libyaml-${{ env.LIBYAML_VERSION }}-${{ hashFiles('libyaml_mingw.patch') }}
+    - name: Build libyaml
+      if: steps.cache-libyaml.outputs.cache-hit != 'true'
+      run: |
+        curl -L https://github.com/yaml/libyaml/archive/${{ env.LIBYAML_VERSION }}.tar.gz | tar zx
+        cd libyaml-${{ env.LIBYAML_VERSION }}
+        patch -p1 < ../libyaml_mingw.patch
+        ./bootstrap
+        ./configure --host ${{ env.HOST }} --prefix=${{ env.PREFIX }}
+        make
+        make install
+    - name: Autogen && configure
+      run: |
+        ./autogen.sh
+        ./configure --host ${{ env.HOST }} --enable-ucs4 --prefix=${{ env.PREFIX }} CPPFLAGS="-I${{ env.PREFIX }}/include/" LDFLAGS="-L${{ env.PREFIX }}/lib/" 
+    - name: Make
+      run: make LDFLAGS="-L${{ env.PREFIX }}/lib/ -avoid-version -Xcompiler -static-libgcc"
+    - name: Check
+      run: make check WINE=wine64
+    - name: Store the test suite log
+      if: ${{ failure() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: test-suite-w64.log
+        path: tests/test-suite.log
+    - name: Install
+      run: make install
+
+    - name: Zip up the build artifacts
+      run: ( cd ${{ env.PREFIX }}; zip -r liblouis.zip * )
+    - name: Archive the build artifacts
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: liblouis-w64.zip
+        path:  ${{ env.PREFIX }}/liblouis.zip
+
+    - name: Upload the assets to the snapshot release
+      # only upload to snapshot page if it is a push to master in the main repo
+      if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository =='liblouis/liblouis'}}
+      uses: shogo82148/actions-upload-release-asset@aaba0f56bdbc1071f4af234d5cb16055e8a400de # v1.10.4
+      with:
+        github_token: ${{ secrets.GITHUB_TOKEN }}
+        upload_url: https://uploads.github.com/repos/liblouis/liblouis/releases/8031256/assets{?name,label}
+        asset_path: ${{ env.PREFIX }}/liblouis.zip
+        asset_name: liblouis-w64.zip
+        asset_content_type: application/zip
+        overwrite: true
+
+    - name: Edit the description of the snapshot release
+      if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository =='liblouis/liblouis'}}
+      run: |
+        if ! curl -H "authorization: Bearer ${{ secrets.GITHUB_TOKEN }}"            \
+                  -H "Accept: application/json"                                     \
+                  -H "Content-type: application/json"                               \
+                  -X PATCH                                                          \
+                  "https://api.github.com/repos/liblouis/liblouis/releases/8031256" \
+                  -d "{\"tag_name\": \"snapshot\",                                  \
+                       \"body\":     \"Latest build: ${{ github.sha }}\"}"          \
+                  2>/dev/null                                                       \
+             | jq -e '.url';                                                        \
+        then                                                                        \
+            echo "Failed to edit release description" &&                            \
+            exit 1;                                                                 \
+        fi

@@ -1,0 +1,129 @@
+# On every version tag push: build + push the Docker image, then publish the draft
+# GitHub release that release-pr.yml already prepared (binaries + auto-generated
+# notes attached to the draft). No rebuild, no CHANGELOG — the draft is the source
+# of truth; this workflow only flips it from draft to published.
+name: Version Release
+
+on:
+  push:
+    tags:
+      - v*
+
+concurrency:
+  group: production-release
+  cancel-in-progress: false
+
+# Least-privilege default: docker-release only needs to read the repo.
+# publish-release overrides this at the job level with contents: write.
+permissions:
+  contents: read
+
+jobs:
+  docker-release:
+    runs-on: ubuntu-latest
+    # Upstream-only: DOCKER_HUB_USERNAME / GHCR_TOKEN aren't configured on forks.
+    if: github.repository == 'StuffAnThings/qbit_manage'
+
+    steps:
+      - name: set lower case owner name
+        run: |
+          echo "OWNER_LC=${OWNER,,}" >>"${GITHUB_ENV}"
+        env:
+          OWNER: "${{ github.repository_owner }}"
+
+      - name: Check Out Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+
+      - name: Login to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ env.OWNER_LC }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: all
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Get the version
+        id: get_version
+        run: echo "VERSION=${GITHUB_REF/refs\/tags\//}" >> "${GITHUB_OUTPUT}"
+
+      - name: Read version from VERSION file
+        id: get_app_version
+        run: echo "APP_VERSION=$(cat VERSION)" >> "${GITHUB_OUTPUT}"
+
+      - name: Set build metadata
+        id: build_meta
+        run: |
+          echo "BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "${GITHUB_OUTPUT}"
+          echo "VCS_REF=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push
+        id: docker_build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ./
+          file: ./Dockerfile
+          build-args: |
+            APP_VERSION=${{ steps.get_app_version.outputs.APP_VERSION }}
+            BUILD_DATE=${{ steps.build_meta.outputs.BUILD_DATE }}
+            VCS_REF=${{ steps.build_meta.outputs.VCS_REF }}
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_HUB_USERNAME }}/qbit_manage:${{ steps.get_version.outputs.VERSION }}
+            ${{ secrets.DOCKER_HUB_USERNAME }}/qbit_manage:latest
+            ghcr.io/${{ env.OWNER_LC }}/qbit_manage:${{ steps.get_version.outputs.VERSION }}
+            ghcr.io/${{ env.OWNER_LC }}/qbit_manage:latest
+
+  publish-release:
+    name: Publish draft release from Release PR
+    runs-on: ubuntu-latest
+    needs: [docker-release]
+    # always(): publishing the release must not be blocked by a transient Docker
+    # push failure — the draft + its assets are independent of the image.
+    # Upstream-only: the draft release + PAT live on the upstream repo.
+    if: always() && github.repository == 'StuffAnThings/qbit_manage'
+    permissions:
+      contents: write
+    steps:
+      - name: Get the version
+        id: get_version
+        run: echo "VERSION=${GITHUB_REF/refs\/tags\//}" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish the draft release (keep its notes + assets)
+        env:
+          GH_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.get_version.outputs.VERSION }}"
+          RELEASE_ERROR="$(mktemp)"
+          trap 'rm -f "$RELEASE_ERROR"' EXIT
+
+          # release-pr.yml created this draft with the standalone binaries +
+          # auto-generated changelog already attached. Just flip it to published;
+          # do NOT touch the body or assets.
+          if ! gh release view "$TAG" >/dev/null 2>"$RELEASE_ERROR"; then
+            if grep -Eq 'release not found|HTTP 404' "$RELEASE_ERROR"; then
+              echo "::error::No release found for tag $TAG; expected a draft created by release-pr.yml."
+            else
+              cat "$RELEASE_ERROR" >&2
+            fi
+            exit 1
+          fi
+
+          gh release edit "$TAG" --draft=false --latest
+          echo "Published release $TAG"

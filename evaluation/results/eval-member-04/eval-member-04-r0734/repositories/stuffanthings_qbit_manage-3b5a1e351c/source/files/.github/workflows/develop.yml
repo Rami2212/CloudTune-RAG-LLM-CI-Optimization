@@ -1,0 +1,248 @@
+# Build develop binaries + Docker `:develop` and refresh the rolling
+# `latest-develop` pre-release. Chains automatically after bump-version-develop.yml
+# (or update-develop-branch.yml) via workflow_run — always checks out the current
+# develop tip so the build includes the post-bump VERSION. workflow_dispatch remains
+# for manual recovery only.
+name: Docker Develop Release
+
+on:
+  workflow_run:
+    workflows:
+      - "Bump Develop VERSION"
+      - "Update Develop Branch"
+    types: [completed]
+    branches: [develop, master]
+  workflow_dispatch:
+
+concurrency:
+  group: develop-release
+  cancel-in-progress: false
+
+jobs:
+  resolve-develop:
+    name: Resolve develop commit
+    if: >-
+      github.repository == 'StuffAnThings/qbit_manage' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+    steps:
+      - name: Check Out develop tip
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: develop
+
+      - name: Record develop HEAD
+        id: head
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build-release-assets:
+    name: Build develop assets
+    needs: resolve-develop
+    # Upstream-only: forks shouldn't burn ~5 OS-runners on every develop push.
+    if: >-
+      github.repository == 'StuffAnThings/qbit_manage' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.workflow_run.conclusion == 'success')
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/build-binaries.yml
+    with:
+      ref: ${{ needs.resolve-develop.outputs.sha }}
+
+  develop-prerelease:
+    name: Update rolling develop pre-release
+    needs: [resolve-develop, build-release-assets]
+    # Upstream-only: rolling pre-release lives on the upstream repo.
+    if: >-
+      github.repository == 'StuffAnThings/qbit_manage' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out pinned develop SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.resolve-develop.outputs.sha }}
+          # Full history + tags so the changelog ranges below can be computed.
+          fetch-depth: 0
+
+      - name: Fetch changelog reference points
+        run: git fetch --tags --force origin master
+
+      - name: Resolve changelog boundaries
+        id: bounds
+        env:
+          GH_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="$(cat VERSION)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          # Last stable tag reachable from master, used only for the section heading.
+          LAST_STABLE="$(git describe --tags --abbrev=0 --match 'v*' origin/master 2>/dev/null || echo '')"
+          echo "stable_heading=## Changes since last stable release${LAST_STABLE:+ ($LAST_STABLE)}" >> "$GITHUB_OUTPUT"
+
+          # Target of the current rolling develop pre-release, captured BEFORE it is
+          # deleted+recreated below, so "since the previous develop build" has a
+          # start point. Skipped when the release is missing, or the recorded commit
+          # is not in this checkout (a force-reset develop can orphan the old build).
+          PREV_SHA="$(gh release view latest-develop --json targetCommitish -q '.targetCommitish' 2>/dev/null || echo '')"
+          if [[ -n "$PREV_SHA" ]] && git rev-parse -q --verify "${PREV_SHA}^{commit}" >/dev/null 2>&1; then
+            echo "prev_sha=$PREV_SHA" >> "$GITHUB_OUTPUT"
+            echo "dev_heading=## Changes since the previous develop build (\`${PREV_SHA:0:7}\`)" >> "$GITHUB_OUTPUT"
+          else
+            echo "prev_sha=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Changelog since last stable release
+        uses: ./.github/actions/release-notes
+        with:
+          new-version: ${{ steps.bounds.outputs.version }}
+          range: origin/master..${{ needs.resolve-develop.outputs.sha }}
+          heading: ${{ steps.bounds.outputs.stable_heading }}
+          empty-message: "No new commits since the last stable release."
+          outfile: /tmp/since_stable.md
+
+      - name: Changelog since previous develop build
+        if: steps.bounds.outputs.prev_sha != ''
+        uses: ./.github/actions/release-notes
+        with:
+          new-version: ${{ steps.bounds.outputs.version }}
+          range: ${{ steps.bounds.outputs.prev_sha }}..${{ needs.resolve-develop.outputs.sha }}
+          heading: ${{ steps.bounds.outputs.dev_heading }}
+          empty-message: "No new commits since the previous develop build."
+          outfile: /tmp/since_dev.md
+
+      - name: Download prepared release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: qbit-manage-release-assets
+          path: release-assets
+
+      - name: Recreate rolling pre-release at current develop HEAD
+        env:
+          GH_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="$(cat VERSION)"
+          TAG="latest-develop"
+          HEAD_SHA="${{ needs.resolve-develop.outputs.sha }}"
+          RELEASE_ERROR="$(mktemp)"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$RELEASE_ERROR" "$NOTES_FILE"' EXIT
+
+          # Assemble the rolling notes: build preamble + a "since last stable" and
+          # (when available) a "since the previous develop build" changelog section.
+          {
+            printf 'Rolling pre-release built from the latest `develop` commit (`%s`).\n' "$HEAD_SHA"
+            printf 'Auto-updated on every merge to develop — this is a development build, not a stable release.\n\n'
+            cat /tmp/since_stable.md
+            if [[ -f /tmp/since_dev.md ]]; then
+              printf '\n\n'
+              cat /tmp/since_dev.md
+            fi
+            printf '\n'
+          } > "$NOTES_FILE"
+
+          # The GitHub API cannot move an existing tag to a new commit, so delete
+          # the rolling release + its tag and recreate both at the current HEAD.
+          # This keeps a single, always-current develop pre-release instead of one
+          # per merge. The tag is intentionally non-`v*` so it never trips
+          # tag.yml / version.yml / pypi-publish.yml.
+          # Only a missing release may skip deletion. Authentication, rate-limit,
+          # and transient API failures must stop the job with their original error.
+          if gh release view "$TAG" >/dev/null 2>"$RELEASE_ERROR"; then
+            gh release delete "$TAG" --cleanup-tag --yes
+          elif grep -Eq 'release not found|HTTP 404' "$RELEASE_ERROR"; then
+            :
+          else
+            cat "$RELEASE_ERROR" >&2
+            exit 1
+          fi
+          gh release create "$TAG" \
+            --target "$HEAD_SHA" \
+            --title "Develop build ($VERSION)" \
+            --notes-file "$NOTES_FILE" \
+            --prerelease \
+            --latest=false \
+            release-assets/*
+
+  docker-develop:
+    needs: resolve-develop
+    runs-on: ubuntu-latest
+    # Upstream-only: DOCKER_HUB_USERNAME / GHCR_TOKEN aren't configured on forks.
+    if: >-
+      github.repository == 'StuffAnThings/qbit_manage' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.workflow_run.conclusion == 'success')
+    permissions:
+      contents: read
+
+    steps:
+      - name: set lower case owner name
+        run: |
+          echo "OWNER_LC=${OWNER,,}" >>"${GITHUB_ENV}"
+        env:
+          OWNER: "${{ github.repository_owner }}"
+
+      - name: Check out pinned develop SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.resolve-develop.outputs.sha }}
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+
+      - name: Login to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ env.OWNER_LC }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: all
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Read version from VERSION file
+        id: get_version
+        run: echo "APP_VERSION=$(cat VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Set build metadata
+        id: build_meta
+        run: |
+          echo "BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+          echo "VCS_REF=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        id: docker_build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ./
+          file: ./Dockerfile
+          build-args: |
+            BRANCH_NAME=develop
+            APP_VERSION=${{ steps.get_version.outputs.APP_VERSION }}
+            BUILD_DATE=${{ steps.build_meta.outputs.BUILD_DATE }}
+            VCS_REF=${{ steps.build_meta.outputs.VCS_REF }}
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_HUB_USERNAME }}/qbit_manage:develop
+            ghcr.io/${{ env.OWNER_LC }}/qbit_manage:develop
