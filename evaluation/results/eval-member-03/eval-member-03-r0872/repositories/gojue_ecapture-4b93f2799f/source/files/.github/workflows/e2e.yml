@@ -1,0 +1,200 @@
+name: E2E Tests
+
+on:
+  pull_request:
+    branches: [master, v2, v1]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [master, v2, v1]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  loong64-e2e:
+    name: OpenSSL/GoTLS / Debian LoongArch64 (Self-hosted)
+    # A same-repository branch requires repository write access. Fork PRs keep
+    # the hosted matrix below; they must not execute on the privileged runner.
+    if: >-
+      github.repository == 'gojue/ecapture' &&
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.event_name != 'pull_request' &&
+        contains(fromJSON('["refs/heads/master","refs/heads/v2","refs/heads/v1"]'), github.ref)))
+    runs-on: [self-hosted, Linux, loongarch64, ecapture]
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      PATH: /usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      GOTOOLCHAIN: local
+      TARGET_ARCH: loong64
+      LOONG64_TOOLCHAIN_TRACE: '1'
+      LOONG64_VMLINUX: /sys/kernel/btf/vmlinux
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+          clean: true
+
+      - name: Check native environment and source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)/$(uname -m)" = Linux/loongarch64
+          test "$(go env GOOS)/$(go env GOARCH)" = linux/loong64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          for tool in bpftool make cc curl openssl tshark; do command -v "$tool"; done
+          bash builder/check-build-environment.sh loong64 linux
+          bash test/e2e/linux/platform_test.sh
+
+      - name: Build and audit current commit with LLVM 22
+        shell: bash
+        run: |
+          set -euo pipefail
+          make clean
+          make core VERSION_NUM="v0.0.0-ci-${GITHUB_SHA:0:12}" \
+            2>&1 | tee "$RUNNER_TEMP/loong64-build.log"
+          builder/verify-loong64-artifact.sh \
+            bin/ecapture .build/linux-loong64/libpcap/libpcap.a \
+            .build/linux-loong64/libpcap/config.log "$RUNNER_TEMP/loong64-build.log"
+          bin/ecapture --help >/dev/null
+          bin/ecapture --version
+
+      - name: OpenSSL and GoTLS E2E on the real kernel (gating)
+        id: capture
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n /usr/local/libexec/ecapture-e2e-job \
+            2>&1 | tee "$RUNNER_TEMP/loong64-e2e.log"
+
+      - name: Clean privileged E2E state
+        if: always()
+        run: sudo -n /usr/bin/python3 -I /etc/ecapture-runner/job-cleanup.py e2e
+
+      - name: Upload LoongArch E2E test log
+        if: always() && steps.capture.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: loong64-e2e-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/loong64-e2e.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  tls-e2e:
+    name: TLS/GnuTLS/GoTLS / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+          cache: true
+
+      - name: Install build and workload dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          # Distribution tshark 3.6/4.2 cannot validate the QUIC v1/v2 fixtures.
+          sudo apt-get install --yes software-properties-common
+          sudo add-apt-repository --yes ppa:wireshark-dev/stable
+          sudo apt-get install --yes \
+            build-essential \
+            pkg-config \
+            libelf-dev \
+            llvm-14 \
+            clang-14 \
+            linux-tools-common \
+            linux-tools-generic \
+            linux-source \
+            libssl-dev \
+            libgnutls28-dev \
+            tshark
+          for tool in clang llc llvm-strip; do
+            sudo ln -sf "/usr/bin/${tool}-14" "/usr/bin/${tool}"
+          done
+
+      - name: Prepare Linux source
+        run: |
+          source_file="$(find /usr/src -maxdepth 1 -name 'linux-source*.tar.bz2' | head -n 1)"
+          if [[ -n "$source_file" ]]; then
+            source_dir="${source_file%.tar.bz2}"
+            # linux-source may precreate this directory while keeping the
+            # source tree in the tarball, so key the extraction on Makefile.
+            if [[ ! -f "$source_dir/Makefile" ]]; then
+              sudo tar -xf "$source_file" -C /usr/src
+            fi
+            if [[ ! -f "$source_dir/.config" ]]; then
+              if [[ -r "/boot/config-$(uname -r)" ]]; then
+                sudo cp "/boot/config-$(uname -r)" "$source_dir/.config"
+                sudo make -C "$source_dir" olddefconfig
+              else
+                sudo make -C "$source_dir" defconfig
+              fi
+            fi
+          fi
+
+      - name: Check non-CO-RE compiler compatibility
+        run: bash test/build/nocore_cflags_test.sh
+
+      - name: Build eCapture
+        run: |
+          make clean
+          make env
+          make -j"$(nproc)"
+          test -x bin/ecapture
+          file bin/ecapture
+
+      - name: OpenSSL and GoTLS (gating)
+        run: |
+          sudo env \
+            PATH="$PATH" \
+            GOCACHE="$RUNNER_TEMP/ecapture-go-cache" \
+            E2E_MODULES='tls gotls' \
+            E2E_MODES='text keylog pcapng' \
+            E2E_STRESS=1 \
+            E2E_KEEP_ARTIFACTS=1 \
+            E2E_ARTIFACT_ROOT="$RUNNER_TEMP/ecapture-e2e" \
+            bash test/e2e/run_e2e.sh
+
+      - name: GnuTLS (gating)
+        if: always()
+        run: |
+          sudo env \
+            PATH="$PATH" \
+            GOCACHE="$RUNNER_TEMP/ecapture-go-cache" \
+            E2E_MODULES=gnutls \
+            E2E_MODES='text keylog pcapng' \
+            E2E_KEEP_ARTIFACTS=1 \
+            E2E_ARTIFACT_ROOT="$RUNNER_TEMP/ecapture-e2e" \
+            bash test/e2e/run_e2e.sh
+
+      - name: Make artifacts readable
+        if: always()
+        run: sudo chown -R "$USER":"$USER" "$RUNNER_TEMP/ecapture-e2e" 2>/dev/null || true
+
+      - name: Upload E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-tls-e2e-${{ matrix.os }}
+          path: ${{ runner.temp }}/ecapture-e2e
+          if-no-files-found: warn
+          retention-days: 7

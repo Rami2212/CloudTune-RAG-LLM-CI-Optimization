@@ -1,0 +1,251 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Keep the prefilled SPX tag. You can leave it blank for publish-dev-npm.'
+        required: false
+        default: &default_release_tag 'v4.0.4'
+        type: string
+      reuse_engine_version:
+        description: 'Optional published runtime version whose verified engine assets should be reused'
+        required: false
+        default: ''
+        type: string
+      platforms:
+        description: 'SPX packages (all or comma-separated web,macos,windows,linux). Dry-run requires web. Ignored by publish-runtime and publish-dev-npm.'
+        required: true
+        default: 'all'
+        type: string
+      operation:
+        description: 'Validate or publish a release, or publish a development npm package'
+        required: true
+        default: 'dry-run'
+        type: choice
+        options:
+          - dry-run
+          - publish-runtime
+          - publish-release
+          - publish-dev-npm
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spx-release
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    name: Build release artifacts
+    if: ${{ inputs.operation != 'publish-dev-npm' }}
+    uses: ./.github/workflows/build_release.yml
+    with:
+      operation: ${{ inputs.operation }}
+      release_tag: ${{ inputs.release_tag }}
+      platforms: ${{ inputs.platforms }}
+      reuse_engine_version: ${{ inputs.reuse_engine_version }}
+
+  run-spxbench-suite:
+    name: Check release candidate with spxbench suite
+    needs: build-release
+    if: ${{ !cancelled() && inputs.operation == 'dry-run' && needs.build-release.result == 'success' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/run_spxbench_suite.yml
+    with:
+      version: ${{ needs.build-release.outputs.version }}
+      suite_name: release-regression
+    secrets:
+      SPXBENCH_API_TOKEN: ${{ secrets.SPXBENCH_API_TOKEN }}
+
+  publish-runtime:
+    name: Publish or reuse runtime release
+    needs: build-release
+    if: ${{ !cancelled() && inputs.operation != 'dry-run' && needs.build-release.result == 'success' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release source for the publish guard
+        if: needs.build-release.outputs.runtime_state == 'missing'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Revalidate locked Godot ancestry before publishing
+        if: needs.build-release.outputs.runtime_state == 'missing'
+        shell: bash
+        run: python3 .github/scripts/runtime/lock_snapshot.py verify-godot
+
+      - name: Set up locked Go for release verification
+        if: needs.build-release.outputs.runtime_state == 'missing'
+        uses: ./.github/actions/setup-toolchain
+
+      - name: Download assembled runtime release
+        if: needs.build-release.outputs.runtime_state == 'missing'
+        uses: actions/download-artifact@v8
+        with:
+          name: spx-runtime-release-${{ needs.build-release.outputs.runtime_version }}
+          path: dist
+
+      - name: Publish immutable runtime release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build-release.outputs.runtime_tag }}
+          RUNTIME_VERSION: ${{ needs.build-release.outputs.runtime_version }}
+          RUNTIME_MANIFEST: ${{ needs.build-release.outputs.runtime_manifest }}
+          RUNTIME_STATE: ${{ needs.build-release.outputs.runtime_state }}
+          REPOSITORY: ${{ needs.build-release.outputs.release_repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "$RUNTIME_STATE" = ready ]; then
+            echo "[info] Reusing verified public runtime release: $RELEASE_TAG"
+            exit 0
+          fi
+          python3 .github/scripts/release/publish.py runtime
+
+  prepare-spx-release:
+    name: Prepare SPX release draft
+    needs: [build-release, publish-runtime]
+    if: ${{ !cancelled() && inputs.operation == 'publish-release' && needs.publish-runtime.result == 'success' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download assembled SPX release
+        uses: actions/download-artifact@v8
+        with:
+          name: spx-product-release-${{ needs.build-release.outputs.version }}
+          path: dist
+
+      - name: Prepare SPX release draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build-release.outputs.release_tag }}
+          REPOSITORY: ${{ needs.build-release.outputs.release_repository }}
+        run: python3 .github/scripts/release/publish.py spx
+
+  publish-npm:
+    name: Publish npm package
+    needs: [build-release, prepare-spx-release]
+    if: ${{ !cancelled() && inputs.operation == 'publish-release' && needs.prepare-spx-release.result == 'success' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish_npm.yml
+    with:
+      target: ${{ github.sha }}
+      release_version: ${{ needs.build-release.outputs.version }}
+      release_artifact: web-release
+
+  validate-dev-npm:
+    name: Validate development npm target
+    if: ${{ inputs.operation == 'publish-dev-npm' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out publication target
+        uses: actions/checkout@v7
+
+      - name: Validate development npm inputs
+        shell: bash
+        env:
+          CURRENT_REF: ${{ github.ref }}
+          CURRENT_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+          DEFAULT_RELEASE_TAG: *default_release_tag
+        run: python3 .github/scripts/release/plan.py dev-target
+
+      - name: Set up locked Go
+        uses: ./.github/actions/setup-toolchain
+
+      - name: Resolve development runtime release
+        id: runtime
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: go run ./.github/cmd/runtime-resolution --github-output "$GITHUB_OUTPUT"
+
+      - name: Require reusable development runtime
+        shell: bash
+        env:
+          RUNTIME_REASON: ${{ steps.runtime.outputs.runtime_reason }}
+          RUNTIME_STATE: ${{ steps.runtime.outputs.runtime_state }}
+        run: python3 .github/scripts/release/plan.py dev-runtime-policy
+
+  publish-dev-npm:
+    name: Publish development npm package
+    needs: validate-dev-npm
+    if: ${{ !cancelled() && inputs.operation == 'publish-dev-npm' && needs.validate-dev-npm.result == 'success' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish_npm.yml
+    with:
+      target: ${{ github.sha }}
+
+  publish-spx-release:
+    name: Finalize SPX release
+    needs: [build-release, prepare-spx-release, publish-npm]
+    if: ${{ !cancelled() && inputs.operation == 'publish-release' && needs.publish-npm.result == 'success' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Publish completed SPX release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build-release.outputs.release_tag }}
+          REPOSITORY: ${{ needs.build-release.outputs.release_repository }}
+        run: gh release edit "$RELEASE_TAG" --repo "$REPOSITORY" --draft=false
+
+  release-gate:
+    name: Verify release operation completed
+    needs:
+      - build-release
+      - publish-runtime
+      - prepare-spx-release
+      - publish-npm
+      - publish-spx-release
+      - run-spxbench-suite
+      - validate-dev-npm
+      - publish-dev-npm
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require the selected operation's terminal jobs
+        shell: python
+        env:
+          OPERATION: ${{ inputs.operation }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          import json
+          import os
+
+          operation = os.environ["OPERATION"]
+          required = {
+              "dry-run": ("build-release", "run-spxbench-suite"),
+              "publish-runtime": ("build-release", "publish-runtime"),
+              "publish-release": ("build-release", "publish-runtime", "prepare-spx-release", "publish-npm", "publish-spx-release"),
+              "publish-dev-npm": ("validate-dev-npm", "publish-dev-npm"),
+          }
+          if operation not in required:
+              raise SystemExit(f"[error] Unsupported release operation: {operation}")
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          for job in required[operation]:
+              result = needs.get(job, {}).get("result", "missing")
+              if result != "success":
+                  raise SystemExit(f"[error] Required job did not succeed: {job} ({result})")

@@ -1,0 +1,224 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  nuget:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Install tools
+      run: |
+        dotnet tool install --global coverlet.console
+
+    - name: Restore
+      run: dotnet restore ./src --verbosity m
+
+    - name: Build
+      run: dotnet build ./src -c Release /p:Version=${{ github.event.release.tag_name }} /p:PackageVersion=${{ github.event.release.tag_name }} --no-restore
+
+    - name: Test with coverage
+      run: |
+        dotnet build ./src/TestProject/TestProject.csproj -c Debug /p:Version=${{ github.event.release.tag_name }}
+        coverlet src/TestProject/bin/Debug/net10.0/TestProject.dll \
+          --target dotnet \
+          --targetargs "src/TestProject/bin/Debug/net10.0/TestProject.dll" \
+          --format opencover \
+          --output src/TestProject/TestResults/coverage.opencover.xml
+
+    - name: Pack
+      run: dotnet pack src/System.Net.IPNetwork -c Release /p:PackageVersion=${{ github.event.release.tag_name }} --no-build
+
+    - name: Upload nupkg to GitHub Release
+      run: gh release upload "${{ github.event.release.tag_name }}" src/System.Net.IPNetwork/bin/Release/*.nupkg --clobber
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Push to NuGet
+      run: dotnet nuget push src/System.Net.IPNetwork/bin/Release/*.nupkg --source https://api.nuget.org/v3/index.json --api-key ${{ secrets.NUGET_API_KEY }} --skip-duplicate
+
+  native-binaries:
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            rid: osx-arm64
+            artifact: ipnetwork-osx-arm64
+          - os: macos-latest
+            rid: osx-x64
+            artifact: ipnetwork-osx-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+            artifact: ipnetwork-linux-x64
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+            artifact: ipnetwork-linux-arm64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Publish Native AOT
+      run: |
+        dotnet publish src/ConsoleApplication \
+          --configuration Release \
+          --runtime ${{ matrix.rid }} \
+          --output publish \
+          /p:Version=${{ github.event.release.tag_name }}
+
+    - name: Create release archive
+      run: |
+        cd publish
+        tar czf ../${{ matrix.artifact }}.tar.gz *
+
+    - name: Upload to GitHub Release
+      run: gh release upload "${{ github.event.release.tag_name }}" "${{ matrix.artifact }}.tar.gz" --clobber
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  homebrew:
+    needs: native-binaries
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Download release tarballs
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        VERSION="${{ github.event.release.tag_name }}"
+        for arch in osx-arm64 osx-x64 linux-arm64 linux-x64; do
+          gh release download "$VERSION" --repo "${{ github.repository }}" --pattern "ipnetwork-${arch}.tar.gz"
+        done
+
+    - name: Compute checksums and update formula
+      env:
+        GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      run: |
+        VERSION="${{ github.event.release.tag_name }}"
+        SHA_OSX_ARM64=$(sha256sum ipnetwork-osx-arm64.tar.gz | cut -d' ' -f1)
+        SHA_OSX_X64=$(sha256sum ipnetwork-osx-x64.tar.gz | cut -d' ' -f1)
+        SHA_LINUX_ARM64=$(sha256sum ipnetwork-linux-arm64.tar.gz | cut -d' ' -f1)
+        SHA_LINUX_X64=$(sha256sum ipnetwork-linux-x64.tar.gz | cut -d' ' -f1)
+
+        cat > ipnetwork.rb <<EOF
+        class Ipnetwork < Formula
+          desc "Command-line utility for complex IPv4 and IPv6 network calculations"
+          homepage "https://github.com/lduchosal/ipnetwork"
+          license "BSD-2-Clause"
+          version "${VERSION}"
+
+          on_macos do
+            if Hardware::CPU.arm?
+              url "https://github.com/lduchosal/ipnetwork/releases/download/${VERSION}/ipnetwork-osx-arm64.tar.gz"
+              sha256 "${SHA_OSX_ARM64}"
+            else
+              url "https://github.com/lduchosal/ipnetwork/releases/download/${VERSION}/ipnetwork-osx-x64.tar.gz"
+              sha256 "${SHA_OSX_X64}"
+            end
+          end
+
+          on_linux do
+            if Hardware::CPU.arm?
+              url "https://github.com/lduchosal/ipnetwork/releases/download/${VERSION}/ipnetwork-linux-arm64.tar.gz"
+              sha256 "${SHA_LINUX_ARM64}"
+            else
+              url "https://github.com/lduchosal/ipnetwork/releases/download/${VERSION}/ipnetwork-linux-x64.tar.gz"
+              sha256 "${SHA_LINUX_X64}"
+            end
+          end
+
+          def install
+            bin.install "ipnetwork"
+          end
+
+          test do
+            output = shell_output("#{bin}/ipnetwork 10.0.0.0/8")
+            assert_match "IPNetwork   : 10.0.0.0/8", output
+          end
+        end
+        EOF
+
+        # Remove leading whitespace from heredoc
+        sed -i 's/^        //' ipnetwork.rb
+
+        # Push to homebrew tap repo
+        CONTENT=$(base64 -w0 ipnetwork.rb)
+        SHA=$(gh api repos/lduchosal/homebrew-ipnetwork/contents/Formula/ipnetwork.rb --jq '.sha')
+        gh api --method PUT repos/lduchosal/homebrew-ipnetwork/contents/Formula/ipnetwork.rb \
+          -f message="chore: bump ipnetwork formula to ${VERSION}" \
+          -f content="$CONTENT" \
+          -f sha="$SHA"
+
+  chocolatey:
+    runs-on: windows-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Publish application (Native AOT)
+      shell: pwsh
+      run: |
+        dotnet publish src/ConsoleApplication `
+          --configuration Release `
+          --runtime win-x64 `
+          --output chocolatey/output/publish `
+          /p:Version=${{ github.event.release.tag_name }}
+
+    - name: Create release archive
+      shell: pwsh
+      run: |
+        Compress-Archive -Path "chocolatey/output/publish/*" -DestinationPath "chocolatey/output/ipnetwork-win-x64.zip"
+
+    - name: Upload zip to GitHub Release
+      shell: pwsh
+      run: |
+        gh release upload "${{ github.event.release.tag_name }}" "chocolatey/output/ipnetwork-win-x64.zip" --clobber
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Build and push Chocolatey package
+      shell: pwsh
+      run: |
+        $version = "${{ github.event.release.tag_name }}"
+        $zipPath = "chocolatey/output/ipnetwork-win-x64.zip"
+
+        # Calculate checksum
+        $checksum = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
+
+        # Update version, checksum in chocolateyinstall.ps1
+        $installScript = Get-Content "chocolatey/tools/chocolateyinstall.ps1" -Raw
+        $installScript = $installScript -replace 'XXX_VERSION_XXX', $version
+        $installScript = $installScript -replace "checksum64\s*=\s*'.*'", "checksum64    = '$checksum'"
+        Set-Content "chocolatey/tools/chocolateyinstall.ps1" $installScript
+
+        # Update version in nuspec
+        $nuspec = Get-Content "chocolatey/ipnetwork.nuspec" -Raw
+        $nuspec = $nuspec -replace 'XXX_VERSION_XXX', $version
+        Set-Content "chocolatey/ipnetwork.nuspec" $nuspec
+
+        # Pack and push
+        Push-Location chocolatey
+        choco pack
+        $nupkg = Get-ChildItem "ipnetwork.*.nupkg" | Select-Object -First 1
+        choco push $nupkg.Name --source https://push.chocolatey.org/ --api-key ${{ secrets.CHOCOLATEY_API_KEY }}
+        Pop-Location

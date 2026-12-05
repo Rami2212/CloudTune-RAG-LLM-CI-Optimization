@@ -1,0 +1,445 @@
+name: ci implementation
+
+on:
+  workflow_call:
+    inputs:
+      trusted:
+        required: true
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The caller grants contents: read; jobs that need more declare it themselves.
+permissions:
+  contents: read
+
+env:
+  MISE_EXPERIMENTAL: true
+  MISE_HTTP_TIMEOUT: 120
+  CARGO_HTTP_MULTIPLEXING: false
+  CARGO_HTTP_TIMEOUT: 120
+  CARGO_NET_RETRY: 10
+  CARGO_TERM_COLOR: always
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  apple-pkl:
+    name: apple-pkl
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          min_version: 2026.12.0
+          cache_save: false
+      - name: Validate v2 fixtures with Apple Pkl
+        run: |
+          mise run pkl:gen
+          python3 scripts/validate-apple-pkl.py
+
+  mcp-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          min_version: 2026.12.0
+          cache_save: false
+      - name: Install JavaScript dependencies
+        uses: jdx/workflows/retry@3ef9553bb2838b0346ff91173fd80bd115449c59 # v1.3.0
+        with:
+          timeout_minutes: 5
+          max_attempts: 3
+          command: mise x -- aube ci
+      - run: ./mcp-ui/node_modules/.bin/vitest run --root mcp-ui
+      - run: ./scripts/check_mcp_ui_fresh
+
+  build:
+    name: build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            runner: namespace-profile-endev-macos-arm64;overrides.cache-tag=cache
+          - os: ubuntu-latest
+            runner: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    runs-on: ${{ !inputs.trusted && matrix.os || matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          min_version: 2026.12.0
+          cache_save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Mount the local mbx store on the Namespace cache volume
+        if: inputs.trusted
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        with:
+          path: ${{ runner.os == 'macOS' && '~/Library/Caches/mbx' || '~/.cache/mbx' }}
+      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+        with:
+          backend: ${{ inputs.trusted && 'local' || 'github' }}
+          cache-generation: ci-v2
+      - run: mise run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hk-${{ matrix.os }}
+          path: target/debug/hk
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          min_version: 2026.12.0
+          cache_save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+        with:
+          cache-generation: ci-v2
+      - name: Build
+        run: mbx build --features git2/vendored-libgit2,git2/vendored-openssl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hk-windows-latest
+          path: target/debug/hk.exe
+  ci-hosted-bats:
+    name: ci-hosted-bats (${{ matrix.os }})
+    needs: build
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+          - os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    # Keep both configuration-specific retry budgets. On macOS that is two
+    # 15-minute libgit2 attempts, two 10-minute nogit attempts, and setup.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 50 }}
+    steps:
+      - run: brew install parallel
+        if: ${{ matrix.os == 'macos-latest' }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Identify the runner's Python for the Bats tool cache key
+        id: bats-python
+        if: runner.os == 'Linux'
+        # uv installs pipx tools against a Python outside the cached directory,
+        # and mise.lock does not pin it. Key on the runner image and its Python
+        # so a different interpreter discards the cache.
+        run: echo "id=${ImageVersion:-unknown}-$(python3 -c 'import sys; print(sys.version.split()[0])')" >> "$GITHUB_OUTPUT"
+      # mise-action saves immediately after its own install, before Bats setup
+      # installs the builtin tool stubs. Restore those tools before mise runs.
+      # The key includes mise.toml and mise.lock (they pin uv) and the runner's
+      # Python because a pipx tool's install depends on both: a restored entry
+      # from before a bump left black without its package (`No module named
+      # 'black'`). Bump the v2 prefix to discard every entry by hand.
+      - name: Restore Bats mise tools
+        id: bats-mise-tools
+        # The cached macOS gem:rubocop install loses its prism dependency on
+        # restore, so keep macOS on the working fresh-install path.
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/mise/installs
+          key: bats-mise-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.bats-python.outputs.id }}-${{ hashFiles('mise-tasks/test/bats/setup', 'test/builtin_tool_stubs*/**', 'mise.toml', 'mise.lock') }}
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          min_version: 2026.12.0
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hk-${{ matrix.os }}
+          path: target/debug
+      - run: chmod +x target/debug/hk
+      - run: mise x -- aube install
+      # The downloaded artifact is this commit's hk, so the bats task runs with
+      # --skip-deps instead of recompiling it (a cold cargo build here cost
+      # 77-183s per job). Its other dependencies run up front, outside the
+      # retry window: the generated pkl files the tests read, and the builtin
+      # tool-stub preinstall.
+      - run: |
+          mise run pkl:gen
+          mise run test:bats:setup
+      - name: Report Bats tool cache size
+        run: du -sh ~/.local/share/mise/installs
+      # Seed after preinstall so frequent main pushes can reuse these tools even
+      # when a later Bats run is cancelled. Pull requests restore read-only.
+      - name: Save Bats mise tools
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bats-mise-tools.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/mise/installs
+          key: ${{ steps.bats-mise-tools.outputs.cache-primary-key }}
+      - name: mise run test:bats:libgit2
+        uses: jdx/workflows/retry@3ef9553bb2838b0346ff91173fd80bd115449c59 # v1.3.0
+        with:
+          # Hosted macOS needs headroom for slow builtin tests. The job limit
+          # allows setup and two full attempts at the selected timeout.
+          timeout_minutes: ${{ matrix.os == 'macos-latest' && 15 || 10 }}
+          max_attempts: 2
+          command: scripts/ci_attempt_notice "bats (libgit2)" mise run --skip-deps test:bats:libgit2
+      # Keep this step independent from libgit2 so one configuration's
+      # failure still reports the other configuration before the job fails.
+      - name: mise run test:bats:nogit
+        if: always()
+        uses: jdx/workflows/retry@3ef9553bb2838b0346ff91173fd80bd115449c59 # v1.3.0
+        with:
+          timeout_minutes: 10
+          max_attempts: 2
+          command: scripts/ci_attempt_notice "bats (nogit)" mise run --skip-deps test:bats:nogit
+  ci-nolibgit2:
+    name: ci-nolibgit2 (${{ matrix.os }})
+    needs: build
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            runner: namespace-profile-endev-macos-arm64
+          - os: ubuntu-latest
+            runner: namespace-profile-endev-linux-amd64
+    runs-on: ${{ !inputs.trusted && matrix.os || matrix.runner }}
+    timeout-minutes: ${{ !inputs.trusted && matrix.os == 'macos-latest' && 40 || 30 }}
+    steps:
+      - run: brew install parallel
+        if: ${{ matrix.os == 'macos-latest' }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Identify the runner's Python for the Bats tool cache key
+        id: bats-python
+        if: runner.os == 'Linux'
+        # uv installs pipx tools against a Python outside the cached directory,
+        # and mise.lock does not pin it. Key on the runner image and its Python
+        # so a different interpreter discards the cache.
+        run: echo "id=${ImageVersion:-unknown}-$(python3 -c 'import sys; print(sys.version.split()[0])')" >> "$GITHUB_OUTPUT"
+      - name: Restore Bats mise tools
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/mise/installs
+          key: bats-mise-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.bats-python.outputs.id }}-${{ hashFiles('mise-tasks/test/bats/setup', 'test/builtin_tool_stubs*/**', 'mise.toml', 'mise.lock') }}
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          min_version: 2026.12.0
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hk-${{ matrix.os }}
+          path: target/debug
+      - run: chmod +x target/debug/hk
+      - run: mise x -- aube install
+      # The downloaded artifact is this commit's hk, so the bats task runs with
+      # --skip-deps instead of recompiling it (a cold cargo build here cost
+      # 77-183s per job). Its other dependencies run up front, outside the
+      # retry window: the generated pkl files the tests read, and the builtin
+      # tool-stub preinstall.
+      - run: |
+          mise run pkl:gen
+          mise run test:bats:setup
+      - name: mise run test:bats:nolibgit2
+        uses: jdx/workflows/retry@3ef9553bb2838b0346ff91173fd80bd115449c59 # v1.3.0
+        with:
+          # Hosted macOS needs headroom for slow builtin tests. The job limit
+          # allows setup and two full attempts at the selected timeout.
+          timeout_minutes: ${{ !inputs.trusted && matrix.os == 'macos-latest' && 15 || 10 }}
+          max_attempts: 2
+          command: scripts/ci_attempt_notice "bats (nolibgit2)" mise run --skip-deps test:bats:nolibgit2
+      - name: Publish builtin test timings
+        if: always()
+        run: |
+          f=target/test-timings/builtins-all.tsv
+          [ -f "$f" ] || exit 0
+          {
+            echo "### Slowest builtin test cases (nolibgit2, ${{ matrix.os }})"
+            echo
+            echo "| ms | case |"
+            echo "| ---: | --- |"
+            head -25 "$f" | awk -F'\t' '{print "| " $1 " | " $2 " |"}'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: test-timings-nolibgit2-${{ matrix.os }}
+          path: target/test-timings/
+          if-no-files-found: ignore
+  ci-other:
+    name: ci-other (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            runner: namespace-profile-endev-macos-arm64;overrides.cache-tag=cache
+          - os: ubuntu-latest
+            runner: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    runs-on: ${{ !inputs.trusted && matrix.os || matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - run: brew install parallel
+        if: ${{ matrix.os == 'macos-latest' }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          min_version: 2026.12.0
+          cache_save: false
+      - name: Mount the local mbx store on the Namespace cache volume
+        if: inputs.trusted
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        with:
+          path: ${{ runner.os == 'macOS' && '~/Library/Caches/mbx' || '~/.cache/mbx' }}
+      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+        with:
+          backend: ${{ inputs.trusted && 'local' || 'github' }}
+          cache-generation: ci-v2
+      - run: mise x -- aube install
+      - name: mise run test:cargo
+        run: mise run test:cargo
+      - name: mise run render
+        run: mise run render
+      - name: assert render produces no diff
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::'mise run render' produced changes. Run it locally and commit."
+            git status
+            git diff HEAD
+            exit 1
+          fi
+      - name: mise run lint
+        run: mise run lint
+        env:
+          JACTIONLINT_ONLINE: 1
+          GITHUB_TOKEN: ${{ github.token }}
+  msrv:
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64;overrides.cache-tag=cache' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          min_version: 2026.12.0
+          cache_save: false
+      - name: Mount the local mbx store on the Namespace cache volume
+        if: inputs.trusted
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        with:
+          path: ${{ runner.os == 'macOS' && '~/Library/Caches/mbx' || '~/.cache/mbx' }}
+      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+        with:
+          backend: ${{ inputs.trusted && 'local' || 'github' }}
+          cache-generation: ci-v2
+      - run: mise run msrv
+  ci-windows:
+    needs: build-windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          min_version: 2026.12.0
+          cache_save: false
+      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+        with:
+          cache-generation: ci-v2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hk-windows-latest
+          path: target/debug
+      - name: Generate builtins metadata
+        run: mise run pkl:gen
+      - name: Run cargo tests
+        run: mbx test --features git2/vendored-libgit2,git2/vendored-openssl -- --skip settings::tests::test_settings
+      - name: Run Pester e2e tests
+        run: |
+          $env:PKL_PATH = "${{ github.workspace }}/pkl"
+          # Runs every Pester case under e2e-win/ (a new case is picked up
+          # automatically; name filters here silently skipped cases before).
+          ./e2e-win/run.ps1
+  final:
+    permissions: {}
+    needs:
+      - apple-pkl
+      - build
+      - build-windows
+      - ci-hosted-bats
+      - ci-nolibgit2
+      - ci-other
+      - ci-windows
+      - mcp-ui
+      - msrv
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64' }}
+    timeout-minutes: 1
+    # Run on success or upstream failure but skip when the workflow is cancelled
+    # — `always()` would override `cancel-in-progress` and waste a runner.
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Check CI job results
+        run: |
+          if [ "${{ needs.apple-pkl.result }}" != "success" ]; then
+            echo "apple-pkl failed or was skipped"
+            exit 1
+          fi
+          if [ "${{ needs.build.result }}" != "success" ]; then
+            echo "build failed or was skipped"
+            exit 1
+          fi
+          if [ "${{ needs.build-windows.result }}" != "success" ]; then
+            echo "build-windows failed or was skipped"
+            exit 1
+          fi
+          if [ "${{ needs.ci-hosted-bats.result }}" != "success" ]; then
+            echo "ci-hosted-bats failed or was skipped"
+            exit 1
+          fi
+          if [ "${{ needs.ci-nolibgit2.result }}" != "success" ]; then
+            echo "ci-nolibgit2 failed or was skipped"
+            exit 1
+          fi
+          if [ "${{ needs.ci-other.result }}" != "success" ]; then
+            echo "ci-other failed or was skipped"
+            exit 1
+          fi
+          if [ "${{ needs.ci-windows.result }}" != "success" ]; then
+            echo "ci-windows failed or was skipped"
+            exit 1
+          fi
+          if [ "${{ needs.mcp-ui.result }}" != "success" ]; then
+            echo "mcp-ui failed or was skipped"
+            exit 1
+          fi
+          if [ "${{ needs.msrv.result }}" != "success" ]; then
+            echo "msrv failed or was skipped"
+            exit 1
+          fi
+          echo "All CI jobs completed successfully"

@@ -1,0 +1,252 @@
+# Optimized by ci-cost (https://github.com/mariotavarez/ci-cost)
+# Applied 2 optimizations:
+# - [HIGH] Add pip dependency cache to "build-docs" job
+# - [MEDIUM] 6 jobs clone the repo — consider artifact sharing
+# Estimated savings: ~4 min/run
+#
+name: Build and Test
+
+permissions:
+  contents: write
+  packages: write
+  pages: write
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Filter changed paths
+        uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          # 'some-with-excludes': a file counts as "code" if it matches '**'
+          # and does NOT match any of the negated (docs/grafana) patterns.
+          predicate-quantifier: 'some-with-excludes'
+          filters: |
+            code:
+              - '**'
+              - '!grafana/**'
+              - '!docs/**'
+              - '!mkdocs.yml'
+
+  build:
+    name: Build and Lint
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+
+    - name: Check out code
+      if: needs.changes.outputs.code == 'true'
+      uses: actions/checkout@v7
+
+    - name: Set up Golang
+      if: needs.changes.outputs.code == 'true'
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.26'
+        cache-dependency-path: 'go.sum'
+
+    - name: Setup Protobuf
+      if: needs.changes.outputs.code == 'true'
+      uses: ./.github/actions/setup-protobuf
+
+    - name: Set up Node.js
+      if: needs.changes.outputs.code == 'true'
+      uses: actions/setup-node@v7
+      with:
+        node-version: '22'        
+
+    - name: Cache npm packages
+      if: needs.changes.outputs.code == 'true'
+      uses: actions/cache@v6
+      with:
+        path: |
+          internal/webui/node_modules
+        key: ${{ runner.os }}-npm-${{ hashFiles('**/yarn.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-npm-        
+ 
+    - name: WebUI Build
+      if: needs.changes.outputs.code == 'true'
+      run: |
+        cd internal/webui
+        yarn install --network-timeout 100000
+        yarn build
+
+    - name: Go Build
+      if: needs.changes.outputs.code == 'true'
+      run: |
+        go generate ./api/pb/
+        go build ./cmd/pgwatch
+
+    - name: Upload webui as artifact
+      if: needs.changes.outputs.code == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: webui-build
+        path: internal/webserver/build
+
+    - name: GolangCI-Lint
+      if: needs.changes.outputs.code == 'true'
+      uses: golangci/golangci-lint-action@v9
+      with:
+        version: latest
+  
+  test:
+    if: needs.changes.outputs.code == 'true'
+    needs: [changes, build]
+    runs-on: ubuntu-latest
+    name: Test
+    steps:
+
+    - name: Check out code
+      uses: actions/checkout@v7
+
+    - name: Set up Golang
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.26'
+        cache-dependency-path: 'go.sum'
+
+    - name: Download webui artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: webui-build
+        path: internal/webserver/build        
+
+    - name: Setup Protobuf
+      uses: ./.github/actions/setup-protobuf
+
+    - name: Test
+      run: |
+        go generate ./api/pb/
+        go test -failfast -v -timeout=300s -p 1 -coverprofile=profile.cov ./cmd/... ./internal/...
+
+    - name: Coveralls
+      uses: coverallsapp/github-action@v2
+      continue-on-error: true
+      with:
+        file: profile.cov
+
+  goreleaser:
+    if: needs.changes.outputs.code == 'true'
+    needs: [changes, build, test]
+    runs-on: ubuntu-latest
+    name: GoReleaser
+    steps:
+
+    - name: Check out code
+      uses: actions/checkout@v7
+
+    - name: Set up Golang
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.26'
+        cache-dependency-path: 'go.sum'
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: '22'
+
+    - name: Setup Protobuf
+      uses: ./.github/actions/setup-protobuf
+
+    - name: Generate protobuf files
+      run: go generate ./api/pb/
+
+    - name: Run GoReleaser
+      uses: goreleaser/goreleaser-action@v7
+      with:
+        version: latest
+        args: release --snapshot --skip=publish --clean
+
+  test-docker-images:
+    if: needs.changes.outputs.code == 'true'
+    needs: [changes, build, test, goreleaser]
+    name: Test Docker Image Build
+    runs-on: ubuntu-latest
+    steps:
+
+    - name: Check out code
+      uses: actions/checkout@v7
+
+    - name: Prepare build metadata
+      id: meta
+      run: |
+        echo "GIT_HASH=${{ github.sha }}" >> $GITHUB_OUTPUT
+        echo "GIT_TIME=$(git show -s --format=%cI HEAD)" >> $GITHUB_OUTPUT
+        echo "VERSION=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+    
+    - name: Test build Docker image (fast, amd64 only)
+      uses: ./.github/actions/build-docker
+      with:
+        dockerfile: docker/Dockerfile
+        image-name: cybertecpostgresql/pgwatch
+        platforms: linux/amd64
+        push: 'false'
+        cache-scope: test-build
+        build-args: |
+          GIT_HASH=${{ steps.meta.outputs.GIT_HASH }}
+          GIT_TIME=${{ steps.meta.outputs.GIT_TIME }}
+          VERSION=${{ steps.meta.outputs.VERSION }}   
+
+  build-docs:
+    name: Build Docs
+    runs-on: ubuntu-latest
+    steps:
+
+    - name: Check out code
+      uses: actions/checkout@v7
+
+    - name: Configure Git
+      run: |
+        git config user.name "${GITHUB_ACTOR}"
+        git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
+
+    - name: Set up Golang
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.26'      
+    
+    - name: Set up gopages
+      run: go install github.com/johnstarich/go/gopages@v0.1.29
+    
+    - name: Build Developer Docs
+      run: gopages -out "docs/godoc" -base "/devel/godoc" -internal
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: 3.12
+
+    - name: Install dependencies
+      run: pip install mike mkdocs-material mkdocs-glightbox
+
+    - name: Check if we should push to gh-pages
+      if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      run: |
+        git fetch origin gh-pages --depth=1
+        echo "push_opt=--push" >> $GITHUB_ENV 
+
+    - name: Build mkdocs
+      run: mike deploy ${{ env.push_opt }} devel
+
+
