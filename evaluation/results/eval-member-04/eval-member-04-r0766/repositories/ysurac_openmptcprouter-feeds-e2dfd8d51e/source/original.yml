@@ -1,0 +1,343 @@
+name: openmptcprouter
+# Firmware releases are the v* tags: the mptcp-bpf-*-v* tags of the .deb
+# releases (made by their own workflows) must not deploy a firmware
+on:
+  push:
+    branches: [develop, master, 'v*']
+    tags: ['v*']
+    # Not evaluated for tag pushes, so releases always build
+    paths-ignore:
+      - '*.md'
+      - 'contributors/**'
+      - 'doc/**'
+      - '*/docs/**'
+      - '.circleci/**'
+      - '.github/*.md'
+      - '.github/workflows/build-mptcp-bpf-*.yml'
+      - '.github/workflows/stale.yml'
+
+# A new push makes the running branch build obsolete; a release build is
+# never cancelled
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  REPO_URL: 'https://github.com/ysurac/openmptcprouter'
+  # Kernel that routers get from release/<tag>/<target>
+  OMR_RELEASE_KERNEL: '6.18'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # mediatek-filogic, mediatek-filogic-bpi, mvebu-cortexa9,
+        # rockchip-armv8, rutm and rutx build all their devices at once
+        # (config-<group> in the openmptcprouter repository)
+        OMR_TARGET: [mediatek-filogic, mediatek-filogic-bpi, rockchip-armv8, mvebu-cortexa9, bpi-r1, bpi-r2, bpi-r64, rpi2, rpi3, rpi4, rpi5, espressobin, x86, x86_64, armsr64, ubnt-erx, r7800, rutm, rutx, qnap-301w]
+        OMR_KERNEL: ["6.18", "7.3"]
+        # Former per-device deploy directories, kept as links to the group
+        include:
+          - OMR_TARGET: mediatek-filogic
+            OMR_LINKS: gl-mt2500 gl-mt2500-airoha gl-mt3000 gl-mt3600be gl-mt5000 gl-mt6000 gl-x3000 gl-xe3000 z8102ax_128m z8102ax_64m z8102ax-emmc z8109ax_128m z8109ax_512m z8802be_128m z8803be
+          - OMR_TARGET: mediatek-filogic-bpi
+            OMR_LINKS: bpi-r3 bpi-r3-mini bpi-r4 bpi-r4-poe bpi-r4-pro-4e bpi-r4-pro-8x
+          - OMR_TARGET: rockchip-armv8
+            OMR_LINKS: r2s r3s r4s r5c r5s r6s
+          - OMR_TARGET: mvebu-cortexa9
+            OMR_LINKS: cznic_turris-omnia wrt32x wrt3200acm
+          - OMR_TARGET: rutx
+            OMR_LINKS: rutx12 rutx50
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Branch name
+      id: branch_name
+      run: |
+        echo "SOURCE_NAME=${GITHUB_REF#refs/*/}" >> $GITHUB_OUTPUT
+        echo "SOURCE_BRANCH=${GITHUB_REF#refs/heads/}" >> $GITHUB_OUTPUT
+        echo "SOURCE_TAG=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+        echo "WORKSPACE=${GITHUB_WORKSPACE}" >> $GITHUB_OUTPUT
+    - name: Prepare
+      run: |
+        sudo apt-get update
+        sudo apt-get install build-essential asciidoc binutils bzip2 gawk gettext git libncurses5-dev libz-dev patch unzip zlib1g-dev lib32gcc-s1 libc6-dev-i386 subversion flex uglifyjs git-core gcc-multilib p7zip p7zip-full msmtp libssl-dev texinfo libglib2.0-dev xmlto qemu-utils upx libelf-dev autoconf automake libtool autopoint device-tree-compiler python3-pyelftools llvm clang python3-docutils
+    - name: Free disk space
+      run: |
+        df -h
+        sudo swapoff -a >/dev/null 2>&1 || true
+        sudo rm -f /swapfile >/dev/null 2>&1 || true
+        sudo apt-get autoremove -y >/dev/null 2>&1 || true
+        sudo apt-get autoclean -y >/dev/null 2>&1 || true
+        sudo rm -rf "/usr/local/share/boost" >/dev/null 2>&1 || true
+        sudo rm -rf "$AGENT_TOOLSDIRECTORY" >/dev/null 2>&1 || true
+        sudo rm -rf /usr/share/dotnet >/dev/null 2>&1 || true
+        sudo rm -rf /usr/local/lib/android >/dev/null 2>&1 || true
+        sudo rm -rf /opt/ghc >/dev/null 2>&1 || true
+        sudo docker rmi $(docker images -qf "dangling=true") >/dev/null 2>&1 || true
+        df -h
+    - name: Clone source code
+      working-directory: ../../
+      env:
+        SOURCE_NAME: ${{ steps.branch_name.outputs.SOURCE_NAME }}
+      run: |
+        if [ "$SOURCE_NAME" = "develop" ]; then
+          OMR_BRANCH=develop
+        else
+          OMR_BRANCH=master
+        fi
+        git clone --depth 1 --branch "$OMR_BRANCH" "$REPO_URL" omr
+        # build.sh takes OMR_RELEASE from the latest tag, which a shallow
+        # clone doesn't have
+        git -C omr fetch --depth 1 origin 'refs/tags/*:refs/tags/*'
+    - name: Prepare buildroot
+      working-directory: ../../omr
+      env:
+        # Build the pushed commit of the repository that ran the workflow,
+        # not the branch tip of ysurac's feed at clone time.
+        OMR_FEED_URL: ${{ github.server_url }}/${{ github.repository }}
+        OMR_FEED_SRC: ${{ github.sha }}
+        OMR_TARGET: ${{ matrix.OMR_TARGET }}
+        OMR_KERNEL: ${{ matrix.OMR_KERNEL }}
+        OMR_HOST: ${{ secrets.OMR_HOST }}
+        OMR_PORT: ${{ secrets.OMR_PORT }}
+        # Per package logs, uploaded when the build fails
+        OMR_LOG: 'yes'
+      run: |
+        ONLY_GET_REPO=yes sh build.sh
+        ONLY_PREPARE=yes sh build.sh
+        make -C "$OMR_TARGET/$OMR_KERNEL/source" defconfig
+    - name: Tools and toolchain cache key
+      id: tt_key
+      working-directory: ../../omr/${{ matrix.OMR_TARGET }}/${{ matrix.OMR_KERNEL }}/source
+      run: |
+        # The toolchain stamps are only compared by date, so the key covers
+        # everything the tools and the toolchain are built from: a stale
+        # toolchain would be reused without any error. Package selections
+        # don't change them and are left out.
+        board=$(sed -n 's/^CONFIG_TARGET_BOARD="\(.*\)"$/\1/p' .config)
+        sum=$( {
+          git ls-files -z -co --exclude-standard -- tools toolchain include scripts rules.mk Makefile target/linux/generic "target/linux/$board" | xargs -0 sha256sum 2>/dev/null
+          grep -vE '^(# )?CONFIG_(PACKAGE|DEFAULT|MODULE|VERSION|BUSYBOX)_' .config
+        } | sha256sum | cut -c1-16)
+        echo "key=tools-toolchain-${ImageOS}-${{ matrix.OMR_TARGET }}-${{ matrix.OMR_KERNEL }}-${sum}" >> "$GITHUB_OUTPUT"
+    - name: Restore tools and toolchain
+      id: tt_cache
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ runner.temp }}/tt-cache
+        key: ${{ steps.tt_key.outputs.key }}
+    - name: Build toolchain
+      working-directory: ../../omr/${{ matrix.OMR_TARGET }}/${{ matrix.OMR_KERNEL }}/source
+      run: |
+        if [ -f "$RUNNER_TEMP/tt-cache/tt.tar" ]; then
+          tar -xf "$RUNNER_TEMP/tt-cache/tt.tar"
+          rm -f "$RUNNER_TEMP/tt-cache/tt.tar"
+          # The fresh checkout is newer than the cached stamps, which would
+          # rebuild everything: date the stamps after it, as
+          # scripts/ext-tools.sh --refresh does for the tools. The prepared
+          # stamps also depend on the source tarballs: fetch them first, or
+          # the fresh dl/ files rebuild the whole toolchain anyway
+          make toolchain/download -j$(nproc) || make toolchain/download -j1 V=s
+          ref=$(mktemp)
+          find staging_dir/host/stamp build_dir/host staging_dir/toolchain-*/stamp build_dir/toolchain-* -type f -empty -print0 | xargs -0 -r touch -r "$ref"
+          rm -f "$ref"
+        fi
+        make IGNORE_ERRORS=m tools/install toolchain/install -j$(nproc) || make IGNORE_ERRORS=m tools/install toolchain/install -j$(nproc)
+    - name: Pack tools and toolchain
+      if: steps.tt_cache.outputs.cache-hit != 'true'
+      working-directory: ../../omr/${{ matrix.OMR_TARGET }}/${{ matrix.OMR_KERNEL }}/source
+      run: |
+        mkdir -p "$RUNNER_TEMP/tt-cache"
+        # Of the toolchain build trees (several GB), only the stamps and the
+        # kernel headers are needed
+        tar -cf "$RUNNER_TEMP/tt-cache/tt.tar" staging_dir/host staging_dir/toolchain-* build_dir/host build_dir/toolchain-*/linux-dev \
+          $(find build_dir/toolchain-* -mindepth 1 -maxdepth 1 -type l) \
+          $(find build_dir/toolchain-* -mindepth 2 -maxdepth 2 -type f -empty -name '.*')
+    - name: Save tools and toolchain
+      if: steps.tt_cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ runner.temp }}/tt-cache
+        key: ${{ steps.tt_key.outputs.key }}
+    - name: Build kernel
+      working-directory: ../../omr/${{ matrix.OMR_TARGET }}/${{ matrix.OMR_KERNEL }}/source
+      run: |
+        rm -rf "$RUNNER_TEMP/tt-cache"
+        make IGNORE_ERRORS=m prepare -j$(nproc) || make IGNORE_ERRORS=m prepare -j$(nproc)
+    - name: Install the apk keys
+      working-directory: ../../omr
+      env:
+        OMR_TARGET: ${{ matrix.OMR_TARGET }}
+        OMR_KERNEL: ${{ matrix.OMR_KERNEL }}
+        OMR_APK_PRIVKEY: ${{ secrets.OMR_APK_PRIVKEY }}
+      run: |
+        # Images must trust the OMR key, so its public half is the
+        # public-key.pem that base-files ships. The private half never
+        # enters the buildroot, where every package build could read it:
+        # packages and indexes are signed with a throwaway key, trusted at
+        # image install time through build-public-key.pem (apk loads every
+        # file of its keys dir), then re-signed after the build. Without the
+        # secret (forks) the buildroot generates its own pair as before.
+        [ -n "$OMR_APK_PRIVKEY" ] || exit 0
+        TOPDIR="$OMR_TARGET/$OMR_KERNEL/source"
+        ( umask 077; openssl ecparam -name prime256v1 -genkey -noout -out "$TOPDIR/private-key.pem" )
+        openssl ec -in "$TOPDIR/private-key.pem" -pubout -out "$TOPDIR/build-public-key.pem"
+        printf '%s\n' "$OMR_APK_PRIVKEY" | openssl ec -pubout -out "$TOPDIR/public-key.pem"
+        # package/Makefile regenerates public-key.pem from private-key.pem
+        # when it is not the newer of the two
+        touch "$TOPDIR/public-key.pem"
+    - name: Build packages
+      working-directory: ../../omr
+      env:
+        OMR_TARGET: ${{ matrix.OMR_TARGET }}
+        OMR_KERNEL: ${{ matrix.OMR_KERNEL }}
+      run: |
+        make IGNORE_ERRORS=m -C $OMR_TARGET/$OMR_KERNEL/source package/{compile,install,index} -j$(nproc) || make IGNORE_ERRORS=m -C $OMR_TARGET/$OMR_KERNEL/source package/{compile,install,index} -j$(nproc)
+    - name: Build image
+      working-directory: ../../omr
+      env:
+        OMR_TARGET: ${{ matrix.OMR_TARGET }}
+        OMR_KERNEL: ${{ matrix.OMR_KERNEL }}
+      run: |
+        make IGNORE_ERRORS=m -C $OMR_TARGET/$OMR_KERNEL/source target/install -j$(nproc) || make IGNORE_ERRORS=m -C $OMR_TARGET/$OMR_KERNEL/source target/install -j$(nproc)
+    - if: failure()
+      name: Upload build logs
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: logs-${{ matrix.OMR_TARGET }}-${{ matrix.OMR_KERNEL }}
+        path: /home/runner/work/omr/${{ matrix.OMR_TARGET }}/${{ matrix.OMR_KERNEL }}/source/logs
+        retention-days: 7
+        if-no-files-found: ignore
+    - name: Sign packages with the OMR key
+      working-directory: ../../omr
+      env:
+        OMR_TARGET: ${{ matrix.OMR_TARGET }}
+        OMR_KERNEL: ${{ matrix.OMR_KERNEL }}
+        OMR_APK_PRIVKEY: ${{ secrets.OMR_APK_PRIVKEY }}
+      run: |
+        [ -n "$OMR_APK_PRIVKEY" ] || exit 0
+        TOPDIR="$PWD/$OMR_TARGET/$OMR_KERNEL/source"
+        APK="$TOPDIR/staging_dir/host/bin/apk"
+        KEYDIR="$(mktemp -d "$RUNNER_TEMP/apkkey.XXXXXX")"
+        trap 'rm -rf "$KEYDIR"' EXIT
+        ( umask 077; printf '%s\n' "$OMR_APK_PRIVKEY" > "$KEYDIR/omr.pem" )
+        # Check against the key the images ship, not the secret itself
+        mkdir "$KEYDIR/trust"
+        cp "$TOPDIR/public-key.pem" "$KEYDIR/trust/"
+        cd "$TOPDIR/bin"
+        # One file per call: apk 3.0.5 adbsign only signs the first file of
+        # a list and leaves the others without any signature
+        find . -name '*.apk' -type f -print0 | xargs -0 -r -n1 "$APK" adbsign --allow-untrusted --reset-signatures --sign-key "$KEYDIR/omr.pem"
+        # Rebuild the indexes instead of re-signing them: the new signature
+        # can change a package's size, which the index records
+        find . -name packages.adb -type f | while IFS= read -r idx; do
+          ( cd "${idx%/packages.adb}" && "$APK" mkndx --root "$TOPDIR" --keys-dir "$KEYDIR/trust" --allow-untrusted --sign "$KEYDIR/omr.pem" --output packages.adb *.apk )
+        done
+        # adbsign exits 0 on errors: fail here if anything is not signed
+        if ! find . \( -name '*.apk' -o -name packages.adb \) -type f -print0 | xargs -0 -r "$APK" verify --keys-dir "$KEYDIR/trust" > "$KEYDIR/verify.log" 2>&1; then
+          grep -v ': OK$' "$KEYDIR/verify.log"
+          exit 1
+        fi
+        find . -name sha256sums -type f | while IFS= read -r sums; do
+          d="${sums%/sha256sums}"
+          while IFS= read -r line; do
+            f="${line#* \*}"
+            case "$f" in
+            *.apk|packages.adb|*/packages.adb)
+              printf '%s *%s\n' "$(sha256sum < "$d/$f" | cut -d' ' -f1)" "$f" ;;
+            *)
+              printf '%s\n' "$line" ;;
+            esac
+          done < "$sums" > "$sums.new"
+          mv "$sums.new" "$sums"
+        done
+    - if: startsWith(github.ref, 'refs/tags/')
+      name: Deploy - Create directory
+      uses: ysurac/ssh-action@5a841de87115730aff750ac127773e3b2b3f56dd # master as of 2026-10-12
+      env:
+          SOURCE_NAME: ${{ steps.branch_name.outputs.SOURCE_NAME }}
+          SOURCE_BRANCH: ${{ steps.branch_name.outputs.SOURCE_BRANCH }}
+          SOURCE_TAG: ${{ steps.branch_name.outputs.SOURCE_TAG }}
+      with:
+        command: |
+          mkdir -p deploy/release/${{env.SOURCE_TAG}}/${{matrix.OMR_KERNEL}}/${{matrix.OMR_TARGET}}
+          for d in ${{ matrix.OMR_LINKS }}; do
+            [ -L "deploy/release/${{env.SOURCE_TAG}}/${{matrix.OMR_KERNEL}}/$d" ] || rm -rf "deploy/release/${{env.SOURCE_TAG}}/${{matrix.OMR_KERNEL}}/$d"
+            ln -sfn "${{matrix.OMR_TARGET}}" "deploy/release/${{env.SOURCE_TAG}}/${{matrix.OMR_KERNEL}}/$d"
+          done
+          # Installed routers and the sysupgrade server use the path without
+          # the kernel
+          if [ "${{matrix.OMR_KERNEL}}" = "${{env.OMR_RELEASE_KERNEL}}" ]; then
+            for d in ${{matrix.OMR_TARGET}} ${{ matrix.OMR_LINKS }}; do
+              [ -L "deploy/release/${{env.SOURCE_TAG}}/$d" ] || rm -rf "deploy/release/${{env.SOURCE_TAG}}/$d"
+              ln -sfn "${{matrix.OMR_KERNEL}}/$d" "deploy/release/${{env.SOURCE_TAG}}/$d"
+            done
+          fi
+        host: ${{ secrets.OMR_DEPLOY_HOST }}
+        user: deploy
+        port: ${{ secrets.OMR_DEPLOY_PORT }}
+        key: ${{ secrets.PRIVATE_KEY }}
+        args: -tt
+    - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      name: Deploy - Create directory
+      uses: ysurac/ssh-action@5a841de87115730aff750ac127773e3b2b3f56dd # master as of 2026-10-12
+      env:
+          SOURCE_NAME: ${{ steps.branch_name.outputs.SOURCE_NAME }}
+          SOURCE_BRANCH: ${{ steps.branch_name.outputs.SOURCE_BRANCH }}
+          SOURCE_TAG: ${{ steps.branch_name.outputs.SOURCE_TAG }}
+      with:
+        command: |
+          mkdir -p deploy/${{env.SOURCE_BRANCH}}/${{matrix.OMR_KERNEL}}/${{matrix.OMR_TARGET}}
+          for d in ${{ matrix.OMR_LINKS }}; do
+            [ -L "deploy/${{env.SOURCE_BRANCH}}/${{matrix.OMR_KERNEL}}/$d" ] || rm -rf "deploy/${{env.SOURCE_BRANCH}}/${{matrix.OMR_KERNEL}}/$d"
+            ln -sfn "${{matrix.OMR_TARGET}}" "deploy/${{env.SOURCE_BRANCH}}/${{matrix.OMR_KERNEL}}/$d"
+          done
+        host: ${{ secrets.OMR_DEPLOY_HOST }}
+        user: deploy
+        port: ${{ secrets.OMR_DEPLOY_PORT }}
+        key: ${{ secrets.PRIVATE_KEY }}
+        args: -tt
+    - name: Move binaries for rsync
+      working-directory: ../../omr
+      env:
+        OMR_TARGET: ${{ matrix.OMR_TARGET }}
+        OMR_KERNEL: ${{ matrix.OMR_KERNEL }}
+        GITHUB_WORKSPACE: ${{ steps.branch_name.outputs.WORKSPACE }}
+      run: |
+        mv ${OMR_TARGET}/${OMR_KERNEL}/source/bin ${GITHUB_WORKSPACE}/
+    - if: startsWith(github.ref, 'refs/tags/')
+      name: Deploy - Upload via rsync
+      uses: ysurac/action-rsync@1032c2593f9067e6ce901a1d77c6342dc50bcd24 # master as of 2026-10-12
+      env:
+        ARGS: -av --delete-after
+        TARGET: deploy/release/${{steps.branch_name.outputs.SOURCE_TAG}}/${{matrix.OMR_KERNEL}}/${{matrix.OMR_TARGET}}
+        SOURCE: ./bin/
+        KEY: ${{ secrets.PRIVATE_KEY }}
+        USER: deploy
+        HOST: ${{ secrets.OMR_DEPLOY_HOST }}
+        PORT: ${{ secrets.OMR_DEPLOY_PORT }}
+        SOURCE_NAME: ${{ steps.branch_name.outputs.SOURCE_NAME }}
+        SOURCE_BRANCH: ${{ steps.branch_name.outputs.SOURCE_BRANCH }}
+        SOURCE_TAG: ${{ steps.branch_name.outputs.SOURCE_TAG }}
+        GITHUB_WORKSPACE: ${{ steps.branch_name.outputs.WORKSPACE }}
+    - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      name: Deploy - Upload via rsync
+      uses: ysurac/action-rsync@1032c2593f9067e6ce901a1d77c6342dc50bcd24 # master as of 2026-10-12
+      env:
+        ARGS: -av --delete-after
+        TARGET: deploy/${{ steps.branch_name.outputs.SOURCE_BRANCH }}/${{matrix.OMR_KERNEL}}/${{matrix.OMR_TARGET}}
+        SOURCE: ./bin/
+        KEY: ${{ secrets.PRIVATE_KEY }}
+        USER: deploy
+        HOST: ${{ secrets.OMR_DEPLOY_HOST }}
+        PORT: ${{ secrets.OMR_DEPLOY_PORT }}
+        SOURCE_NAME: ${{ steps.branch_name.outputs.SOURCE_NAME }}
+        SOURCE_BRANCH: ${{ steps.branch_name.outputs.SOURCE_BRANCH }}
+        SOURCE_TAG: ${{ steps.branch_name.outputs.SOURCE_TAG }}
+        GITHUB_WORKSPACE: ${{ steps.branch_name.outputs.WORKSPACE }}
+
