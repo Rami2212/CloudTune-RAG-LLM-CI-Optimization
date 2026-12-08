@@ -1,0 +1,206 @@
+name: Build and Publish Service Docker Images
+
+on:
+  push:
+    # To run on every push to main
+    branches: [ "main" ]
+    paths:
+      - 'libs/**'
+      - 'projects/**'
+
+    # Release tags: images tagged with the release (e.g. v2.2.3), which a deployment made by `nemesis init` pins to
+    # (paths are not checked for tag pushes)
+    tags: [ "v*.*.*" ]
+  workflow_dispatch: # For manual triggering
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: "specterops/nemesis" # ${{ github.repository }} causes issues as SpecterOps is not all lowercase
+
+jobs:
+
+  build-service-images:
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+        service:
+          - name: agents
+            context: .
+            dockerfile: ./projects/agents/Dockerfile
+          - name: alerting
+            context: .
+            dockerfile: ./projects/alerting/Dockerfile
+          - name: cli
+            context: .
+            dockerfile: ./projects/cli/Dockerfile
+          - name: decompiler-service
+            context: .
+            dockerfile: ./projects/decompiler_service/Dockerfile
+          - name: document-conversion
+            context: .
+            dockerfile: ./projects/document_conversion/Dockerfile
+          - name: dotnet-service
+            context: .
+            dockerfile: ./projects/dotnet_service/Dockerfile
+          - name: file-enrichment
+            context: .
+            dockerfile: ./projects/file_enrichment/Dockerfile
+          - name: frontend
+            context: ./projects/frontend
+            dockerfile: ./projects/frontend/Dockerfile
+          - name: housekeeping
+            context: .
+            dockerfile: ./projects/housekeeping/Dockerfile
+          - name: jupyter
+            context: .
+            dockerfile: ./projects/jupyter/Dockerfile
+          - name: web-api
+            context: .
+            dockerfile: ./projects/web_api/Dockerfile
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0  # Fetch all history for git info
+
+      - name: Generate version.json
+        # The same script local builds use; it escapes the commit message and author for JSON
+        env:
+          NEMESIS_GIT_BRANCH: ${{ github.ref_name }}
+        run: |
+          ./tools/generate-version.sh version.json "GitHub Actions"
+          cat version.json
+          # The frontend writes it from this build arg (one line, for the build-args list)
+          echo "VERSION_JSON=$(jq -c . version.json)" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set platform variables
+        run: |
+          if [ "${{ matrix.runner }}" = "ubuntu-22.04" ]; then
+            echo "PLATFORM=linux/amd64" >> $GITHUB_ENV
+            echo "ARCH=amd64" >> $GITHUB_ENV
+          else
+            echo "PLATFORM=linux/arm64" >> $GITHUB_ENV
+            echo "ARCH=arm64" >> $GITHUB_ENV
+          fi
+
+      - name: Extract metadata for ${{ matrix.service.name }} image
+        id: meta
+        uses: docker/metadata-action@030e881283bb7a6894de51c315a6bfe6a94e05cf # v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.service.name }}
+          tags: |
+            type=sha,format=short,suffix=-${{ env.ARCH }}
+            type=ref,event=branch,suffix=-${{ env.ARCH }}
+            type=ref,event=pr,suffix=-${{ env.ARCH }}
+            type=raw,value=latest-${{ env.ARCH }},enable={{is_default_branch}}
+            type=raw,value=${{ github.ref_name }}-${{ env.ARCH }}
+
+      - name: Build and push ${{ matrix.service.name }} image
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7
+        with:
+          context: ${{ matrix.service.context }}
+          file: ${{ matrix.service.dockerfile }}
+          push: true
+          platforms: ${{ env.PLATFORM }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION_JSON=${{ env.VERSION_JSON }}
+            PYTHON_BASE_DEV_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/python-base-dev:latest
+            PYTHON_BASE_PROD_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/python-base-prod:latest
+            INSPECT_ASSEMBLY_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/inspect-assembly:latest
+          cache-from: |
+            type=gha,scope=${{ matrix.service.name }}-${{ env.ARCH }}-${{ github.ref_name }}
+            type=gha,scope=${{ matrix.service.name }}-${{ env.ARCH }}-main
+          cache-to: |
+            type=gha,mode=min,scope=${{ matrix.service.name }}-${{ env.ARCH }}-${{ github.ref_name }}
+
+  # Create multi-arch manifest
+  create-manifest:
+    needs: build-service-images
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        service:
+          - web-api
+          - dotnet-service
+          - decompiler-service
+          - file-enrichment
+          - frontend
+          - jupyter
+          - alerting
+          - agents
+          - cli
+          - housekeeping
+          - document-conversion
+
+    steps:
+      - name: Log in to the Container registry
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata for manifest
+        id: meta
+        uses: docker/metadata-action@030e881283bb7a6894de51c315a6bfe6a94e05cf # v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.service }}
+          tags: |
+            type=sha,format=short
+            type=ref,event=branch
+            type=ref,event=pr
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ github.ref_name }}
+
+      - name: Create and push multi-arch manifest
+        run: |
+          # Create multi-arch manifests for each tag
+          echo '${{ steps.meta.outputs.tags }}' | while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              echo "Creating manifest for: $tag"
+
+              # Check which images actually exist
+              IMAGES=""
+              if docker buildx imagetools inspect "${tag}-amd64" > /dev/null 2>&1; then
+                IMAGES="$IMAGES ${tag}-amd64"
+                echo "Found AMD64 image: ${tag}-amd64"
+              else
+                echo "WARNING: AMD64 image not found: ${tag}-amd64"
+              fi
+
+              if docker buildx imagetools inspect "${tag}-arm64" > /dev/null 2>&1; then
+                IMAGES="$IMAGES ${tag}-arm64"
+                echo "Found ARM64 image: ${tag}-arm64"
+              else
+                echo "WARNING: ARM64 image not found: ${tag}-arm64"
+              fi
+
+              if [ -n "$IMAGES" ]; then
+                echo "Creating manifest with images:$IMAGES"
+                docker buildx imagetools create --tag "$tag" $IMAGES
+              else
+                echo "ERROR: No images found for $tag"
+                exit 1
+              fi
+            fi
+          done

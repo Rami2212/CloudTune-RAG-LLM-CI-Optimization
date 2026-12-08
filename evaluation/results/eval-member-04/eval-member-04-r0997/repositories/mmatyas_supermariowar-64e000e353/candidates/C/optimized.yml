@@ -1,0 +1,113 @@
+name: Build - Windows
+on: workflow_call
+
+env:
+  COMMON_CMAKE_ARGS: >-
+    -B build
+    -G Ninja
+    -DCMAKE_BUILD_TYPE=Release
+    -DSMW_INSTALL_PORTABLE=ON
+
+jobs:
+  mingw-cross:
+    name: MinGW
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'recursive'
+      - name: Cache MinGW SDL libraries
+        id: cache-mingw-deps
+        uses: actions/cache@v4
+        with:
+          path: /tmp/smwlibs
+          key: mingw-sdl-libs-${{ hashFiles('.github/workflows/build_windows.yml') }}
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++-mingw-w64-x86-64-posix ninja-build
+          cmake --version
+      - name: Download SDL libraries
+        if: steps.cache-mingw-deps.outputs.cache-hit != 'true'
+        run: |
+          curl -L https://github.com/mmatyas/supermariowar/releases/download/v2.0-beta.0/smwlibs-sdl3-mingw64.tar.xz | tar xJf - -C /tmp/
+
+      - name: Configure
+        run: cmake $COMMON_CMAKE_ARGS
+          -DCMAKE_TOOLCHAIN_FILE=../.github/workflows/mingw_toolchain.cmake
+          -DBUILD_TESTS=OFF
+      - name: Build
+        run: cmake --build build --verbose
+
+      - name: Package
+        run: |
+          cmake --install build --prefix supermariowar --strip
+          rm -rf supermariowar/include supermariowar/lib
+          cp /usr/lib/gcc/x86_64-w64-mingw32/13-posix/{libgcc_s_seh-1,libstdc++-6}.dll supermariowar/
+          cp /usr/x86_64-w64-mingw32/lib/libwinpthread-1.dll supermariowar/
+          cp /tmp/smwlibs/bin/{SDL3,SDL3_image,SDL3_mixer}.dll supermariowar/
+          zip -9 -r "supermariowar_$(date +%F)_windows.zip" supermariowar
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: supermariowar_windows
+          path: supermariowar_*_windows.zip
+
+  msvc:
+    name: MSVC
+    runs-on: windows-latest
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'recursive'
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: mozilla/sccache-action@v0.0.9
+
+      - name: Cache MSVC SDL libraries
+        id: cache-msvc-deps
+        uses: actions/cache@v4
+        with:
+          path: libs
+          key: msvc-sdl-libs-${{ hashFiles('.github/workflows/build_windows.yml') }}
+      - name: Download dependencies
+        if: steps.cache-msvc-deps.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p libs
+          curl -L https://www.libsdl.org/release/SDL3-devel-3.4.18-VC.zip | tar -x --strip-components=1 -C libs
+          curl -L https://www.libsdl.org/projects/SDL_image/release/SDL3_image-devel-3.4.8-VC.zip | tar -x --strip-components=1 -C libs
+          curl -L https://www.libsdl.org/projects/SDL_mixer/release/SDL3_mixer-devel-3.2.4-VC.zip | tar -x --strip-components=1 -C libs
+      - name: Prepare build directory
+        run: |
+          mkdir -p build
+          cp libs/lib/x64/*.dll build/
+
+      - name: Configure
+        shell: bash
+        run: cmake $COMMON_CMAKE_ARGS
+          -DCMAKE_PREFIX_PATH=libs
+          -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+
+      - name: Build
+        run: cmake --build build --verbose --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build/tests --output-on-failure --build-config Release
+
+      - name: Package
+        shell: bash
+        run: |
+          cmake --install build --prefix supermariowar --strip --config Release
+          rm -rf supermariowar/include supermariowar/lib
+          cp libs/lib/x64/*.dll supermariowar/
+          7z a "supermariowar_$(date +%F)_windows-msvc.zip" supermariowar
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: supermariowar_windows-msvc
+          path: supermariowar_*_windows-msvc.zip

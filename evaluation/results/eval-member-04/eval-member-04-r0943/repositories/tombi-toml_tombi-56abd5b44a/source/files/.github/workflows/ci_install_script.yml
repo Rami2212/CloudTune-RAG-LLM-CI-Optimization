@@ -1,0 +1,552 @@
+name: CI Install Script
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      relevant: ${{ steps.filter.outputs.relevant }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - id: filter
+        uses: $/.github/actions/relevant-changes
+        with:
+          base-sha: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          head-sha: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          paths: |
+            .cargo/**
+            Cargo.toml
+            Cargo.lock
+            mise.toml
+            crates/**
+            extensions/**
+            rust/**
+            xtask/**
+            schemas/**
+            www.schemastore.org/**
+            www.schemastore.tombi/**
+            tombi.toml
+            type-test.toml
+            docs/public/install.sh
+            docs/public/install.ps1
+            .github/scripts/install-cross.sh
+            .github/actions/relevant-changes/**
+            .github/actions/set-version/**
+            .github/workflows/ci_install_script.yml
+            .github/workflows/release_cli_vscode.yml
+
+  build-cli-illumos:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.relevant == 'true'
+    name: Build CLI (x86_64-unknown-illumos)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      TOMBI_TARGET: x86_64-unknown-illumos
+      TOMBI_DIST_CARGO: cross
+      # This artifact is only used by the OmniOS smoke test, not published.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      # Don't strip illumos binaries because stripping on a different platform
+      # breaks illumos observability tooling such as pstack. See
+      # https://github.com/oxidecomputer/helios/issues/147.
+      CARGO_PROFILE_RELEASE_STRIP: "none"
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.0.0
+        with:
+          install_args: "rust"
+
+      - name: Install cross
+        run: .github/scripts/install-cross.sh
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - uses: $/.github/actions/set-version
+
+      - name: Run xtask dist
+        run: cargo xtask dist
+
+      - name: Verify tombi-cli artifact
+        run: |
+          artifact="dist/tombi-cli-${TOMBI_VERSION}-${TOMBI_TARGET}.tar.gz"
+          archive_root="tombi-cli-${TOMBI_VERSION}-${TOMBI_TARGET}"
+          expected_path="${archive_root}/tombi"
+
+          test -f "${artifact}"
+          test "$(tar -tzf "${artifact}")" = "${expected_path}"
+
+          extract_dir="${RUNNER_TEMP}/tombi-cli-illumos"
+          mkdir -p "${extract_dir}"
+          tar -xzf "${artifact}" -C "${extract_dir}"
+          test -x "${extract_dir}/${expected_path}"
+
+      - name: Verify tombi CLI is an unstripped illumos ELF
+        run: |
+          binary="target/${TOMBI_TARGET}/release/tombi"
+          file_output="$(file "${binary}")"
+          printf '%s\n' "${file_output}"
+
+          case "${file_output}" in
+          *"ELF 64-bit LSB executable"*"interpreter /lib/amd64/ld.so.1"*) ;;
+          *)
+            echo "illumos CLI binary is not a Solaris-ABI ELF executable" >&2
+            exit 1
+            ;;
+          esac
+
+          case "${file_output}" in
+          *", not stripped")
+            ;;
+          *)
+            echo "illumos CLI binary was stripped; stripping is explicitly disabled for illumos" >&2
+            exit 1
+            ;;
+          esac
+
+      - name: Upload tombi-cli artifact for smoke test
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: tombi-cli-x86_64-unknown-illumos-smoke
+          path: dist/tombi-cli-*-x86_64-unknown-illumos.tar.gz
+
+  smoke-test-cli-illumos:
+    needs: build-cli-illumos
+    name: Smoke test CLI on OmniOS (x86_64-unknown-illumos)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: tombi-cli-x86_64-unknown-illumos-smoke
+          path: dist
+
+      # Test that the CLI runs on OmniOS (an illumos distro).
+      - name: Run tombi CLI and install.sh on OmniOS
+        uses: vmactions/omnios-vm@v1.3.3
+        with:
+          release: r151058
+          usesh: true
+          mem: 4096
+          run: |
+            # Download the CLI artifact and ensure it runs.
+            set -ex
+            uname -a
+            mkdir -p smoke
+            gunzip -c dist/tombi-cli-*-x86_64-unknown-illumos.tar.gz > smoke/tombi-cli.tar
+            (cd smoke && tar -xf tombi-cli.tar)
+            bin="$(find smoke -name tombi -type f)"
+            "$bin" --version
+            printf 'title = "smoke"\nvalue   =    1\n' > smoke/smoke.toml
+            "$bin" format --offline smoke/smoke.toml
+            cat smoke/smoke.toml
+            "$bin" lint --offline smoke/smoke.toml
+
+            # Test that the install script works.
+            mkdir -p smoke/install-dir
+            PATH="${PWD}/smoke/install-dir:${PATH}"
+            export PATH
+            if ! sh ./docs/public/install.sh --install-dir smoke/install-dir > smoke/install.log 2>&1; then
+              cat smoke/install.log
+              exit 1
+            fi
+            cat smoke/install.log
+            grep "Detected system: x86_64-unknown-illumos" smoke/install.log
+            tombi --version
+
+  test-install-script:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.relevant == 'true'
+    name: Test install.sh (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            exe_name: tombi
+          - os: macos-latest
+            exe_name: tombi
+          - os: windows-latest
+            exe_name: tombi.exe
+      fail-fast: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add install directory to PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve release artifact metadata
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          case "$(uname -s)" in
+            MINGW*|MSYS*|CYGWIN*|Windows_NT)
+              github_api_curl() {
+                GITHUB_API_URL="$1" powershell.exe -NoProfile -NonInteractive -Command \
+                  '$ErrorActionPreference = "Stop"; $headers = @{ Accept = "application/vnd.github+json"; Authorization = "Bearer " + $env:GITHUB_TOKEN; "X-GitHub-Api-Version" = "2022-11-28" }; (Invoke-RestMethod -Headers $headers -Uri $env:GITHUB_API_URL | ConvertTo-Json -Depth 100)'
+              }
+              ;;
+            *)
+              github_api_curl() {
+                curl -fsSL \
+                  -H "Accept: application/vnd.github+json" \
+                  -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                  -H "X-GitHub-Api-Version: 2022-11-28" \
+                  "$@"
+              }
+              ;;
+          esac
+
+          requested_version="$(grep -E '^LATEST_STABLE_VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"$' ./docs/public/install.sh)"
+          requested_version="${requested_version#LATEST_STABLE_VERSION=\"}"
+          requested_version="${requested_version%\"}"
+          if [ -z "$requested_version" ]; then
+            echo "Failed to resolve LATEST_STABLE_VERSION" >&2
+            exit 1
+          fi
+
+          latest_version="$(github_api_curl https://api.github.com/repos/tombi-toml/tombi/releases/latest | jq -r '.tag_name | sub("^v"; "")')"
+          if [ -z "$latest_version" ] || [ "$latest_version" = "null" ]; then
+            echo "Failed to resolve the latest published release tag" >&2
+            exit 1
+          fi
+
+          if github_api_curl "https://api.github.com/repos/tombi-toml/tombi/releases/tags/v${requested_version}" >/dev/null 2>&1; then
+            version="$requested_version"
+          else
+            echo "Release v${requested_version} is not published yet; falling back to v${latest_version} for installer CI." >&2
+            version="$latest_version"
+          fi
+
+          version_prefix="${version%%[-+]*}"
+          IFS=. read -r major minor patch <<<"$version_prefix"
+          case "$(uname -s)" in
+            Linux)
+              case "$(uname -m)" in
+                aarch64) target="aarch64-unknown-linux-musl" ;;
+                armv7l) target="arm-unknown-linux-gnueabihf" ;;
+                *) target="x86_64-unknown-linux-musl" ;;
+              esac
+              if [ "$major" -eq 0 ] && { [ "$minor" -lt 9 ] || { [ "$minor" -eq 9 ] && [ "$patch" -lt 23 ]; }; }; then
+                extension=".gz"
+              else
+                extension=".tar.gz"
+              fi
+              ;;
+            Darwin)
+              case "$(uname -m)" in
+                arm64) arch="aarch64" ;;
+                *) arch="x86_64" ;;
+              esac
+              target="${arch}-apple-darwin"
+              if [ "$major" -eq 0 ] && { [ "$minor" -lt 9 ] || { [ "$minor" -eq 9 ] && [ "$patch" -lt 23 ]; }; }; then
+                extension=".gz"
+              else
+                extension=".tar.gz"
+              fi
+              ;;
+            MINGW*|MSYS*|CYGWIN*|Windows_NT)
+              case "$(uname -m)" in
+                aarch64) arch="aarch64" ;;
+                *) arch="x86_64" ;;
+              esac
+              target="${arch}-pc-windows-msvc"
+              extension=".zip"
+              ;;
+            *)
+              echo "Unsupported OS" >&2
+              exit 1
+              ;;
+          esac
+
+          asset_name="tombi-cli-${version}-${target}${extension}"
+          release_json="$(github_api_curl "https://api.github.com/repos/tombi-toml/tombi/releases/tags/v${version}")"
+          url="$(printf '%s' "$release_json" | jq -r --arg name "$asset_name" '.assets[] | select(.name == $name) | .browser_download_url' | head -n 1)"
+          checksum="$(printf '%s' "$release_json" | jq -r --arg name "$asset_name" '.assets[] | select(.name == $name) | .digest' | head -n 1)"
+
+          if [ -z "$url" ] || [ "$url" = "null" ]; then
+            echo "Failed to resolve release asset URL for ${asset_name}" >&2
+            exit 1
+          fi
+          if [ -z "$checksum" ] || [ "$checksum" = "null" ]; then
+            echo "Failed to resolve release asset digest for ${asset_name}" >&2
+            exit 1
+          fi
+
+          checksum="${checksum#sha256:}"
+          if ! printf '%s' "$checksum" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "Invalid release asset digest for ${asset_name}: ${checksum}" >&2
+            exit 1
+          fi
+
+          metadata_file="${RUNNER_TEMP}/install-metadata.env"
+          {
+            printf 'version=%s\n' "$version"
+            printf 'target=%s\n' "$target"
+            printf 'extension=%s\n' "$extension"
+            printf 'url=%s\n' "$url"
+            printf 'checksum=%s\n' "$checksum"
+          } > "$metadata_file"
+
+      - name: Run install script without checksum
+        run: |
+          . "${RUNNER_TEMP}/install-metadata.env"
+          chmod +x ./docs/public/install.sh
+          ./docs/public/install.sh --version "$version"
+
+      - name: Run install script with plain checksum
+        run: |
+          . "${RUNNER_TEMP}/install-metadata.env"
+          install_dir="${RUNNER_TEMP}/install-with-checksum"
+          mkdir -p "$install_dir"
+          ./docs/public/install.sh \
+            --version "$version" \
+            --install-dir "$install_dir" \
+            --checksum "$checksum"
+          test -f "$install_dir/${{ matrix.exe_name }}"
+
+      - name: "Run install script with sha256: checksum"
+        run: |
+          . "${RUNNER_TEMP}/install-metadata.env"
+          install_dir="${RUNNER_TEMP}/install-with-prefixed-checksum"
+          mkdir -p "$install_dir"
+          ./docs/public/install.sh \
+            --version "$version" \
+            --install-dir "$install_dir" \
+            --checksum "sha256:${checksum}"
+          test -f "$install_dir/${{ matrix.exe_name }}"
+
+      - name: Reject wrong checksum before install
+        run: |
+          . "${RUNNER_TEMP}/install-metadata.env"
+          install_dir="${RUNNER_TEMP}/install-with-bad-checksum"
+          mkdir -p "$install_dir"
+          log_file="${RUNNER_TEMP}/bad-checksum.log"
+          set +e
+          ./docs/public/install.sh \
+            --version "$version" \
+            --install-dir "$install_dir" \
+            --checksum "0000000000000000000000000000000000000000000000000000000000000000" \
+            >"$log_file" 2>&1
+          status=$?
+          set -e
+          test "$status" -ne 0
+          test ! -f "$install_dir/${{ matrix.exe_name }}"
+          grep -q "Checksum verification failed" "$log_file"
+          grep -q "Expected:" "$log_file"
+          grep -q "Actual:" "$log_file"
+
+      - name: Reject invalid checksum formats
+        run: |
+          invalid_cases=(
+            "sha1:0123456789abcdef0123456789abcdef01234567"
+            "1234"
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+          )
+          for checksum in "${invalid_cases[@]}"; do
+            log_file="${RUNNER_TEMP}/invalid-checksum-$(printf '%s' "$checksum" | tr ':/' '__').log"
+            set +e
+            ./docs/public/install.sh --checksum "$checksum" >"$log_file" 2>&1
+            status=$?
+            set -e
+            test "$status" -ne 0
+            grep -Eq "Unsupported checksum format|Invalid checksum" "$log_file"
+          done
+
+          log_file="${RUNNER_TEMP}/invalid-checksum-empty.log"
+          set +e
+          ./docs/public/install.sh --checksum "" >"$log_file" 2>&1
+          status=$?
+          set -e
+          test "$status" -ne 0
+          grep -q "Invalid checksum" "$log_file"
+
+      - name: Verify tombi binary exists
+        run: |
+          test -f "$HOME/.local/bin/${{ matrix.exe_name }}"
+          echo "Binary found at $HOME/.local/bin/${{ matrix.exe_name }}"
+
+      - name: Verify tombi command works
+        run: |
+          ${{ matrix.exe_name }} --version
+          ${{ matrix.exe_name }} --help
+
+  test-install-powershell:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.relevant == 'true'
+    name: Test install.ps1 (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve release artifact metadata
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $installer = Get-Content -Raw ./docs/public/install.ps1
+          $versionMatch = [regex]::Match(
+            $installer,
+            '(?m)^\$LatestStableVersion = "([0-9]+\.[0-9]+\.[0-9]+)"$'
+          )
+          if (-not $versionMatch.Success) {
+            throw "Failed to resolve LatestStableVersion"
+          }
+
+          $headers = @{
+            Accept = "application/vnd.github+json"
+            Authorization = "Bearer $env:GITHUB_TOKEN"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          }
+          $requestedVersion = $versionMatch.Groups[1].Value
+          try {
+            $release = Invoke-RestMethod `
+              -Headers $headers `
+              -Uri "https://api.github.com/repos/tombi-toml/tombi/releases/tags/v$requestedVersion"
+            $version = $requestedVersion
+          }
+          catch {
+            Write-Warning "Release v$requestedVersion is not published yet; falling back to the latest release."
+            $release = Invoke-RestMethod `
+              -Headers $headers `
+              -Uri "https://api.github.com/repos/tombi-toml/tombi/releases/latest"
+            $version = $release.tag_name -replace "^v", ""
+          }
+
+          $architecture = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
+            "aarch64"
+          }
+          else {
+            "x86_64"
+          }
+          $assetName = "tombi-cli-$version-$architecture-pc-windows-msvc.zip"
+          $asset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+          if ($null -eq $asset) {
+            throw "Failed to resolve release asset $assetName"
+          }
+
+          $checksum = $asset.digest -replace "^sha256:", ""
+          if ($checksum -notmatch "^[0-9a-f]{64}$") {
+            throw "Invalid release asset digest for ${assetName}: $checksum"
+          }
+
+          "INSTALL_VERSION=$version" >> $env:GITHUB_ENV
+          "INSTALL_CHECKSUM=$checksum" >> $env:GITHUB_ENV
+
+      - name: Run PowerShell installer without checksum
+        shell: powershell
+        run: |
+          $installDir = Join-Path $env:LOCALAPPDATA "tombi\bin"
+          $userPathBefore = [Environment]::GetEnvironmentVariable("Path", "User")
+          $processPathBefore = $env:PATH
+          $installedPath = & ./docs/public/install.ps1 -Version $env:INSTALL_VERSION
+          if ($installedPath -ne (Join-Path $installDir "tombi.exe")) {
+            throw "Unexpected installed path: $installedPath"
+          }
+          if ([Environment]::GetEnvironmentVariable("Path", "User") -ne $userPathBefore) {
+            throw "The installer unexpectedly modified the user PATH."
+          }
+          if ($env:PATH -ne $processPathBefore) {
+            throw "The installer unexpectedly modified the process PATH."
+          }
+          & $installedPath --version
+          & $installedPath --help
+
+      - name: Run PowerShell installer with plain checksum
+        shell: powershell
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP "install-powershell-checksum"
+          & ./docs/public/install.ps1 `
+            -Version $env:INSTALL_VERSION `
+            -InstallDir $installDir `
+            -Checksum $env:INSTALL_CHECKSUM
+          if (-not (Test-Path -LiteralPath (Join-Path $installDir "tombi.exe") -PathType Leaf)) {
+            throw "Installed binary was not found."
+          }
+
+      - name: Run PowerShell installer with sha256 checksum
+        shell: powershell
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP "install-powershell-prefixed-checksum"
+          & ./docs/public/install.ps1 `
+            -Version $env:INSTALL_VERSION `
+            -InstallDir $installDir `
+            -Checksum "sha256:$env:INSTALL_CHECKSUM"
+          if (-not (Test-Path -LiteralPath (Join-Path $installDir "tombi.exe") -PathType Leaf)) {
+            throw "Installed binary was not found."
+          }
+
+      - name: Reject wrong checksum before install
+        shell: powershell
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP "install-powershell-bad-checksum"
+          try {
+            & ./docs/public/install.ps1 `
+              -Version $env:INSTALL_VERSION `
+              -InstallDir $installDir `
+              -Checksum ("0" * 64)
+            throw "Installer unexpectedly accepted an incorrect checksum."
+          }
+          catch {
+            if ($_.Exception.Message -notmatch "Checksum verification failed") {
+              throw
+            }
+          }
+          if (Test-Path -LiteralPath (Join-Path $installDir "tombi.exe")) {
+            throw "Binary was installed despite the checksum mismatch."
+          }
+
+      - name: Reject invalid checksum formats
+        shell: powershell
+        run: |
+          $invalidChecksums = @(
+            "sha1:0123456789abcdef0123456789abcdef01234567",
+            "1234",
+            ("z" * 64),
+            ""
+          )
+          foreach ($checksum in $invalidChecksums) {
+            try {
+              & ./docs/public/install.ps1 -Checksum $checksum
+              throw "Installer unexpectedly accepted checksum '$checksum'."
+            }
+            catch {
+              if ($_.Exception.Message -notmatch "Unsupported checksum format|Invalid checksum") {
+                throw
+              }
+            }
+          }

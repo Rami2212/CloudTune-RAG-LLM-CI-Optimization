@@ -1,0 +1,89 @@
+# For most projects, this workflow file will not need changing; you simply need
+# to commit it to your repository.
+#
+# You may wish to alter this file to override the set of languages analyzed,
+# or to provide custom queries or build logic.
+#
+# ******** NOTE ********
+# We have attempted to detect the languages in your repository. Please check
+# the `language` matrix defined below to confirm you have the correct set of
+# supported CodeQL languages.
+#
+name: "Emulation and test"
+
+on:
+  push:
+    branches: [ "master", "development", "development-eddsa" ]
+  pull_request:
+    # The branches below must be a subset of the branches above
+    branches: [ "master", "development", "development-eddsa" ]
+  schedule:
+    - cron: '23 5 * * 4'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout repository and submodules
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
+        persist-credentials: false
+    - name: Build in container
+      run: ./tests/build-in-docker.sh
+    - name: Export image
+      run: |
+        mkdir -p artifacts
+        docker save pico-hsm-test:bookworm -o artifacts/docker-image.tar
+    - name: Temporarily save image
+      uses: actions/upload-artifact@v4
+      with:
+        name: docker-artifact
+        path: artifacts
+        retention-days: 1
+
+  test:
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        suite: ["pkcs11", "pytest", "sc-hsm-pkcs11"]
+    steps:
+    - name: Checkout repository and submodules
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
+        persist-credentials: false
+    - name: Retrieve saved image
+      uses: actions/download-artifact@v4
+      with:
+        name: docker-artifact
+        path: artifacts
+    - name: Load image
+      run: |
+        cd artifacts
+        docker load -q -i docker-image.tar
+    - name: Generate temporary PR memory passphrase
+      if: github.event_name == 'pull_request'
+      id: pr-memory
+      run: |
+        passphrase="$(openssl rand -hex 32)"
+        echo "::add-mask::${passphrase}"
+        echo "passphrase=${passphrase}" >> "$GITHUB_OUTPUT"
+    - name: Prepare fresh memory archive for PR tests
+      if: github.event_name == 'pull_request'
+      env:
+        PICO_HSM_MEMORY_PASSPHRASE: ${{ steps.pr-memory.outputs.passphrase }}
+      run: ./tests/prepare-memory-in-docker.sh
+    - name: Test ${{ matrix.suite }}
+      env:
+        PICO_HSM_MEMORY_PASSPHRASE: ${{ github.event_name == 'pull_request' && steps.pr-memory.outputs.passphrase || secrets.PICO_HSM_MEMORY_PASSPHRASE }}
+      run: ./tests/run-test-in-docker.sh ${{ matrix.suite }}
