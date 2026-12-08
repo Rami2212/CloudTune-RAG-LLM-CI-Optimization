@@ -1,0 +1,194 @@
+name: Update Service Version
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        type: string
+        description: The service to update the version for
+        required: true
+    secrets:
+      botGitHubToken:
+        required: true
+
+jobs:
+  update-version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate service input and set variables
+        id: service-config
+        run: |
+          service="${{ inputs.service }}"
+          valid_services=("api-gateway" "mgmt" "pipeline" "model" "artifact" "console" "ray")
+
+          if [[ ! " ${valid_services[@]} " =~ " ${service} " ]]; then
+            echo "Error: Invalid service '${service}'. Must be one of: ${valid_services[*]}"
+            exit 1
+          fi
+
+          echo "Valid service: ${service}"
+
+          # Set repository and version variable based on service
+          case "${service}" in
+            "api-gateway")
+              echo "repository=api-gateway" >> $GITHUB_OUTPUT
+              echo "version_var=API_GATEWAY_VERSION" >> $GITHUB_OUTPUT
+              echo "helm_path=apiGateway.image.tag" >> $GITHUB_OUTPUT
+              ;;
+            "mgmt")
+              echo "repository=mgmt-backend" >> $GITHUB_OUTPUT
+              echo "version_var=MGMT_BACKEND_VERSION" >> $GITHUB_OUTPUT
+              echo "helm_path=mgmtBackend.image.tag" >> $GITHUB_OUTPUT
+              ;;
+            "pipeline")
+              echo "repository=pipeline-backend" >> $GITHUB_OUTPUT
+              echo "version_var=PIPELINE_BACKEND_VERSION" >> $GITHUB_OUTPUT
+              echo "helm_path=pipelineBackend.image.tag" >> $GITHUB_OUTPUT
+              ;;
+            "artifact")
+              echo "repository=artifact-backend" >> $GITHUB_OUTPUT
+              echo "version_var=ARTIFACT_BACKEND_VERSION" >> $GITHUB_OUTPUT
+              echo "helm_path=artifactBackend.image.tag" >> $GITHUB_OUTPUT
+              ;;
+            "model")
+              echo "repository=model-backend" >> $GITHUB_OUTPUT
+              echo "version_var=MODEL_BACKEND_VERSION" >> $GITHUB_OUTPUT
+              echo "helm_path=modelBackend.image.tag" >> $GITHUB_OUTPUT
+              ;;
+            "ray")
+              echo "repository=ray" >> $GITHUB_OUTPUT
+              echo "version_var=RAY_VERSION" >> $GITHUB_OUTPUT
+              echo "helm_path=ray-cluster.image.tag" >> $GITHUB_OUTPUT
+              ;;
+            "console")
+              echo "repository=console" >> $GITHUB_OUTPUT
+              echo "version_var=CONSOLE_VERSION" >> $GITHUB_OUTPUT
+              echo "helm_path=console.image.tag" >> $GITHUB_OUTPUT
+              ;;
+          esac
+
+      - name: Checkout instill-core repository
+        uses: actions/checkout@v4
+        with:
+          repository: instill-ai/instill-core
+          token: ${{ secrets.botGitHubToken }}
+
+      - name: Get current version from instill-core
+        id: current-version
+        run: |
+          current_version=$(grep "${{ steps.service-config.outputs.version_var }}=" .env | cut -d'=' -f2)
+          # Add 'v' prefix if current_version follows semantic versioning pattern (x.y.z)
+          if [[ $current_version =~ ^[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; then
+            current_version="v$current_version"
+          fi
+          echo "current_version=$current_version" >> $GITHUB_OUTPUT
+          echo "Current ${{ steps.service-config.outputs.version_var }} in instill-core: $current_version"
+
+      - name: Checkout service repository
+        uses: actions/checkout@v4
+        with:
+          repository: instill-ai/${{ steps.service-config.outputs.repository }}
+          token: ${{ secrets.botGitHubToken }}
+          fetch-depth: 0
+
+      - name: Get short commit hash
+        id: commit-hash
+        run: echo "short_hash=$(git rev-parse --short=7 HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Check for semantic version tag and determine new version
+        id: new-version
+        run: |
+          commit_hash="${{ steps.commit-hash.outputs.short_hash }}"
+          # Check if the current commit has a semantic version tag
+          git_tag=$(git tag --points-at HEAD | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+
+          if [ -n "$git_tag" ]; then
+            # Remove 'v' prefix if present for semantic version tags
+            new_version=${git_tag#v}
+            echo "Found semantic version tag: $git_tag, using version: $new_version"
+          else
+            # Use commit hash if no semantic version tag found
+            new_version=$commit_hash
+            echo "No semantic version tag found, using commit hash: $new_version"
+          fi
+
+          echo "new_version=$new_version" >> $GITHUB_OUTPUT
+
+      - name: Get commit messages between versions
+        id: commit-messages
+        run: |
+          current_version="${{ steps.current-version.outputs.current_version }}"
+          new_version="${{ steps.new-version.outputs.new_version }}"
+          commit_hash="${{ steps.commit-hash.outputs.short_hash }}"
+
+          # Get full commit hashes
+          if [ -n "$current_version" ] && git rev-parse --verify "$current_version" >/dev/null 2>&1; then
+            current_full_hash=$(git rev-parse "$current_version")
+            new_full_hash=$(git rev-parse "$commit_hash")
+
+            # Get commit messages between the two versions
+            commit_messages=$(git log --pretty=format:"- %s" "$current_full_hash..$new_full_hash" | sed -E 's/ \(#([0-9]+)\)$/ (instill-ai\/${{ steps.service-config.outputs.repository }}#\1)/')
+
+            # Handle case where there are no new commits
+            if [ -z "$commit_messages" ]; then
+              commit_messages="No new commits since last update"
+            fi
+          else
+            commit_messages="- Initial version update"
+          fi
+
+          # Use EOF delimiter to handle multiline output
+          {
+            echo "commit_messages<<EOF"
+            echo "$commit_messages"
+            echo "EOF"
+          } >> $GITHUB_OUTPUT
+
+      - name: Checkout instill-core repository
+        uses: actions/checkout@v4
+        with:
+          repository: instill-ai/instill-core
+          token: ${{ secrets.botGitHubToken }}
+
+      - name: Install yq - portable yaml processor
+        uses: mikefarah/yq@v4
+        with:
+          cmd: yq --version
+
+      - name: Update service version
+        run: |
+          # Update the service version in .env file
+          sed -i "s/${{ steps.service-config.outputs.version_var }}=.*/${{ steps.service-config.outputs.version_var }}=${{ steps.new-version.outputs.new_version }}/" .env
+
+          # Update the image tag in helm chart values.yaml
+          # Use sed to preserve exact file formatting (yq reformats YAML and adds blank lines)
+          # Find the repository line and update the tag on the next line
+          sed -i "/repository: instill\/${{ steps.service-config.outputs.repository }}/{n;s/tag: .*/tag: \"${{ steps.new-version.outputs.new_version }}\"/}" charts/core/values.yaml
+
+          # Verify the changes
+          echo "Updated ${{ steps.service-config.outputs.version_var }} to: ${{ steps.new-version.outputs.new_version }}"
+          grep "${{ steps.service-config.outputs.version_var }}=" .env
+          echo "Updated helm chart ${{ steps.service-config.outputs.helm_path }} to: ${{ steps.new-version.outputs.new_version }}"
+          yq eval '.${{ steps.service-config.outputs.helm_path }}' charts/core/values.yaml
+
+      - name: Create Pull Request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.botGitHubToken }}
+          commit-message: "chore(env): update ${{ steps.service-config.outputs.version_var }}"
+          title: "chore(env): update ${{ steps.service-config.outputs.version_var }}"
+          body: |
+            Because
+            - The version of the ${{ steps.service-config.outputs.repository }} service is not updated in the instill-core repository.
+
+            This commit
+            - updates the `${{ steps.service-config.outputs.version_var }}` in the `.env` file to `${{ steps.new-version.outputs.new_version }}`.
+            - updates the `${{ steps.service-config.outputs.helm_path }}` in the helm chart values.yaml file to `${{ steps.new-version.outputs.new_version }}`.
+
+            ## Changes in ${{ steps.service-config.outputs.repository }}
+            ${{ steps.commit-messages.outputs.commit_messages }}
+
+          branch: chore/update-${{ inputs.service }}-version
+          base: main
+          draft: false
+          delete-branch: true

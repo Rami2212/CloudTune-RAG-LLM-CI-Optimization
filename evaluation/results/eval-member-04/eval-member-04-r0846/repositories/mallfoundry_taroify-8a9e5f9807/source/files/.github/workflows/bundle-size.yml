@@ -1,0 +1,139 @@
+name: Bundle Size
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/bundle-size*.yml"
+      - "gulpfile.js"
+      - "package.json"
+      - "packages/**"
+      - "scripts/bundle-size-report.mjs"
+      - "tsconfig.json"
+      - "typings.d.ts"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bundle-size-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PNPM_VERSION: "10.34.5"
+
+jobs:
+  measure:
+    if: github.repository == 'taroify/taroify'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install pull request dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build pull request packages
+        run: |
+          pnpm run build:packages
+          pnpm run build:cli
+
+      - name: Measure pull request packages
+        run: node scripts/bundle-size-report.mjs --output current.json
+
+      - name: Prepare base worktree
+        run: |
+          BASE_PATH=".ci-bundle-base-${RANDOM}-${RANDOM}"
+          echo "BASE_PATH=$BASE_PATH" >> "$GITHUB_ENV"
+          git worktree add --detach "$BASE_PATH" "${{ github.event.pull_request.base.sha }}"
+
+      - name: Install base dependencies
+        run: |
+          if [ -f "$BASE_PATH/pnpm-lock.yaml" ]; then
+            if node -e 'const pkg = require(`./${process.argv[1]}/package.json`); process.exit(pkg.scripts?.["prepare:workspaces"] ? 0 : 1)' "$BASE_PATH"; then
+              pnpm --dir "$BASE_PATH" run prepare:workspaces
+            fi
+            pnpm --dir "$BASE_PATH" install --frozen-lockfile --ignore-scripts
+          else
+            (
+              cd "$BASE_PATH"
+              corepack yarn install --frozen-lockfile --ignore-scripts
+            )
+          fi
+
+      - name: Build base packages
+        run: |
+          if [ -f "$BASE_PATH/pnpm-lock.yaml" ]; then
+            if ! pnpm --dir "$BASE_PATH" exec gulp --version >/dev/null 2>&1; then
+              export PATH="$BASE_PATH/packages/gulp/node_modules/.bin:$PATH"
+              export NODE_PATH="$BASE_PATH/node_modules/.pnpm/node_modules${NODE_PATH:+:$NODE_PATH}"
+            fi
+
+            if node -e 'const pkg = require(`./${process.argv[1]}/package.json`); process.exit(pkg.scripts?.["prepare:workspaces"] ? 0 : 1)' "$BASE_PATH"; then
+              BASE_ICONS_LINK="$BASE_PATH/packages/commerce/node_modules/@taroify/icons"
+              if [ ! -e "$BASE_ICONS_LINK" ]; then
+                mkdir -p "$BASE_PATH/packages/commerce/node_modules/@taroify"
+                ln -s "../../../../bundles/icons" "$BASE_ICONS_LINK"
+              fi
+            fi
+
+            pnpm --dir "$BASE_PATH" run build:packages
+            pnpm --dir "$BASE_PATH" run build:cli
+          else
+            (
+              cd "$BASE_PATH"
+              corepack yarn run build:packages
+              corepack yarn run build:cli
+            )
+          fi
+
+      - name: Measure base packages
+        run: |
+          if [ -d "$BASE_PATH/packages/core/publish" ]; then
+            node scripts/bundle-size-report.mjs \
+              --packages-dir "${BASE_PATH}/packages" \
+              --output base.json
+          else
+            node scripts/bundle-size-report.mjs \
+              --bundles-dir "${BASE_PATH}/bundles" \
+              --output base.json
+          fi
+
+      - name: Compare package sizes
+        run: |
+          node scripts/bundle-size-report.mjs \
+            --compare base.json \
+            --current current.json \
+            --output stats.txt
+
+      - name: Upload package size report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bundle-size-stats
+          path: stats.txt
+          retention-days: 1
+
+      - name: Cleanup base worktree
+        if: always()
+        run: |
+          if [ -n "${BASE_PATH:-}" ] && [ -d "$BASE_PATH" ]; then
+            git worktree remove --force "$BASE_PATH"
+          fi

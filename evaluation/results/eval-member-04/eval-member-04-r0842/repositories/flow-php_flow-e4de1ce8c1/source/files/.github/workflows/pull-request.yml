@@ -1,0 +1,80 @@
+name: pull-request
+
+on:
+  pull_request:
+    types: ["opened", "edited", "reopened", "ready_for_review", "synchronize"]
+
+permissions: {}
+
+jobs:
+  # Code borrowed from: https://github.com/carthage-software/mago/blob/main/.github/workflows/commit-authorship.yml
+  check-commit-authorship:
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    # See https://stackoverflow.com/a/72408109
+    concurrency:
+      group: ${{ github.workflow }}-check-commit-authorship-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: "Check for LLM authorship"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_COUNT: ${{ github.event.pull_request.commits }}
+        run: |
+          pattern="claude|anthropic|gemini|codex|openai|cursor|copilot"
+          failed=0
+
+          if [ "$COMMIT_COUNT" -gt 250 ]; then
+            echo "::error::This pull request has $COMMIT_COUNT commits, but the GitHub API returns at most 250. Split it into smaller pull requests."
+            exit 1
+          fi
+
+          for commit in $(gh api --paginate "repos/$REPOSITORY/pulls/$PR_NUMBER/commits" --jq '.[] | @base64'); do
+            json=$(base64 -d <<< "$commit")
+            sha=$(jq -r '.sha' <<< "$json")
+            author=$(jq -r '"\(.commit.author.name) <\(.commit.author.email)>"' <<< "$json")
+            committer=$(jq -r '"\(.commit.committer.name) <\(.commit.committer.email)>"' <<< "$json")
+            body=$(jq -r '.commit.message' <<< "$json" | tail -n +2)
+
+            if echo "$author" | grep -iqE "$pattern"; then
+            echo "::error::Commit $sha has LLM author: $author"
+            failed=1
+            fi
+
+            if echo "$committer" | grep -iqE "$pattern"; then
+            echo "::error::Commit $sha has LLM committer: $committer"
+            failed=1
+            fi
+
+            if echo "$body" | grep -iqE "^co-authored-by:.*($pattern)"; then
+            trailer=$(echo "$body" | grep -iE "^co-authored-by:.*($pattern)")
+            echo "::error::Commit $sha has AI co-author: $trailer"
+            failed=1
+            fi
+          done
+
+          if [ "$failed" -eq 1 ]; then
+            echo ""
+            echo "Commits must be authored by humans. LLM tools are welcome, but"
+            echo "the commit author must be a real person we can reach out to."
+            echo ""
+            echo "Please rebase and amend your commits to use your own identity,"
+            echo "and remove any LLM Co-Authored-By trailers."
+            exit 1
+          fi
+
+  pull-request-description:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: "Pull Request Description - Validate"
+        uses: "docker://aeonphp/automation@sha256:efd2a2ed267aab2c45bed40540f0e522487c6817f5ae81f76032768b6ef47ed6"
+        env:
+          AEON_AUTOMATION_GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+        with:
+          entrypoint: "/composer/vendor/bin/automation"
+          args: "pull-request:description:check ${{ github.repository }} ${{ github.event.pull_request.number }} --skip-from=\"dependabot[bot]\""
