@@ -1,4 +1,4 @@
-# Why Arm C was slower than Arms B and A
+# Why Arm C was slower than Arms B and A in some trials
 
 
 

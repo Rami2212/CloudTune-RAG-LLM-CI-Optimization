@@ -6,7 +6,7 @@ The evaluation tests whether optimized CI workflows preserve required behavior w
 
 - **A — Original:** unchanged workflow; establishes the baseline.
 - **B — CI-Cost:** workflow candidate from the pinned, source-corrected CI-Cost implementation.
-- **C — RAG + LLM:** candidate from retrieval against the frozen BGE-M3 knowledge base and a fixed OpenRouter model (nvidia/nemotron-3-ultra).
+- **C — RAG + LLM:** candidate from retrieval against the frozen BGE-M3 knowledge base and a fixed OpenRouter model (nvidia/nemotron-3-ultra-550b-a55b:free).
 
 The analysis addresses three research questions:
 
@@ -25,7 +25,7 @@ Before execution, screen each assigned repository for a safe, active build or te
 1. Prepare A from the original pinned workflow.
 2. Generate B with the pinned CI-Cost release and its reviewed source correction.
 3. Generate C using the frozen RAG corpus, the same pinned BGE-M3 embedding revision, retrieved evidence, repository context, and the fixed LLM configuration. Preserve retrieved record identifiers and candidate provenance.
-4. Apply the same conservative safety gate to B and C. Check YAML structure and Actions syntax, workflow triggers and permissions, job and matrix preservation, build/test commands, dependency inputs, and allowed change scope. The current automatic admission policy is limited to narrow, additive dependency-download caching.
+4. Apply the same conservative safety gate to B and C. Check YAML structure and Actions syntax, workflow triggers and permissions, job and matrix preservation, build/test commands, dependency inputs, and allowed change scope.
 
 Record each result as admitted, rejected, review-required, inconclusive, no-change, or failed. An optimizer’s no-change decision is retained in the denominator; it is not presented as an applied optimization or a measured saving. Execute optimized candidates only after they pass admission. Preserve original workflow behavior and required checks as correctness constraints.
 

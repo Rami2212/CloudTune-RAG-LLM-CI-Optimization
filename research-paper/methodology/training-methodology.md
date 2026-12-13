@@ -6,17 +6,18 @@ This document covers the work up to creation of the retrieval dataset. It ends b
 
 ## Work completed
 
-The literature extraction contains 16 CI optimization pattern records drawn from five papers. Each record captures the optimization mechanism, method, applicability conditions, limitations, reported findings and metrics, and a source locator. The records are currently marked as drafts in the knowledge registry.
+The literature extraction contains 16 CI optimization pattern records drawn from five papers. Each record captures the optimization mechanism, method, applicability conditions, limitations, reported findings and metrics, and a source locator.
 
 ## CI time optimization coverage
 
 The knowledge base covers mechanisms that affect CI elapsed time, runner time, queue delay, or time to failure feedback:
 
-- **Reduce repeated work:** cache dependency downloads; cache Bazel build results; evaluate dependency-cache overhead; reuse validated build environments; share cached build dependencies; reuse work across compatible configurations.
-- **Avoid unnecessary work:** cancel remaining matrix jobs after failure; cancel superseded runs; skip explicitly dispensable workflow runs; filter triggers by changed paths; pause repeatedly failing scheduled workflows; suppress schedules during repository inactivity; select tests using change dependencies; select builds using change or outcome predictions; skip steps using traced dependencies; remove genuinely unused outputs; evaluate skipping unused-dependency updates.
-- **Improve feedback and bound execution:** run previously failing jobs first; prioritize tests for early failure feedback; prioritize queued builds; tune Bazel build parallelism; bound jobs with a custom timeout; derive timeout candidates from successful history; predict duration to guide investigation; repair evidenced configuration smells.
+- **Reduce repeated work:** cache dependency downloads; evaluate dependency-cache overhead; reuse validated build environments; share cached build dependencies; reuse work across compatible configurations.
+- **Avoid unnecessary work:** cancel remaining matrix jobs after failure; cancel superseded runs; filter triggers by changed paths; select tests using change dependencies; skip steps using traced dependencies; remove genuinely unused outputs; evaluate skipping unused-dependency updates.
+- **Improve feedback and control execution:** prioritize tests for early feedback; set custom job timeouts; derive timeouts from successful-run history; repair evidenced configuration smells.
 
-These are research mechanisms and reported findings, not locally measured CI time savings. The dataset-preparation process has no recorded elapsed-time measurements, so it makes no runtime or speedup claims.
+
+Pattern testing selects examples for RAG using development repositories. Its timings are excluded from the separate held-out A/B/C evaluation.
 
 ## CI time measurement loop
 

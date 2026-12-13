@@ -4,12 +4,12 @@ Arm A denotes the original workflow, Arm B denotes CI-Cost, and Arm C denotes RA
 
 ## 4.1 Overview of Results
 
-The dataaset includes 4000 records: complete A/B/C records and records with `FAILED` status. Timing comparisons use only complete, paired records because incomplete records lack measurements for all three arms.
+The dataaset includes 4000 records: complete A/B/C records and records with failures. Timing comparisons use only complete, paired records because incomplete records lack measurements for all three arms.
 
-| Recorded outcome | Share of repository rows |
-| --- | ---: |
-| `COMPLETE` | 96.44% |
-| `FAILED_TARGET_CI` | 3.56% |
+| Recorded outcome                                   | Share of repository rows |
+|----------------------------------------------------|-------------------------:|
+| Complete                                           |                   81.70% |
+| Failures, rejections, no-change and other outcomes |                   18.30% |
 
 
 ## 4.2 Performance Evaluation
@@ -28,7 +28,7 @@ A positive value indicates a reduction, a negative value indicates a slowdown, a
 | B — CI-Cost | 130.15 | 83.00 | 271.03 | 124.00 |
 | C — RAG + LLM | 116.19 | 76.00 | 250.59 | 108.00 |
 
-These are summaries of per-repository medians, not summaries of all individual trial durations. Elapsed time describes workflow duration; runner time sums job execution and can be higher when jobs run concurrently.
+These are summaries of per-repository medians, not summaries of all individual trial durations. Workflow elapsed time counts only periods when at least one job was running, excluding idle gaps. Summed job runtime adds all job execution durations, counting concurrent jobs separately.
 
 | Comparison | Mean elapsed saving | Median elapsed saving | Mean runner saving | Aggregate elapsed saving | Aggregate runner saving |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -36,20 +36,8 @@ These are summaries of per-repository medians, not summaries of all individual t
 | C versus A | 13.41% | 12.50% | 12.12% | 12.52% | 8.97% |
 | C versus B | 10.39% | 8.33% | 9.05% | 10.72% | 7.54% |
 
-Across the paired medians, elapsed totals are 28,821 seconds for A, 28,243 seconds for B, and 25,214 seconds for C. C therefore saves 3,607 seconds relative to A and 3,029 seconds relative to B. Summed repository median runner times are 59,738 seconds for A, 58,813 seconds for B, and 54,378 seconds for C; C saves 5,360 seconds relative to A and 4,435 seconds relative to B.
 
-## 4.3 Functional Testing Results
-
-The attached data does not include attempted, comparable, or failed repetition counters, so the functional summary is limited to the recorded status percentages.
-
-| Recorded outcome | Share of repository rows |
-| --- | ---: |
-| `COMPLETE` | 96.44% |
-| `FAILED_TARGET_CI` | 3.56% |
-
-These percentages describe this dataset, not a failure rate for all possible repositories or workflows.
-
-## 4.4 Comparison with Existing Solutions
+## 4.3 Comparison with Existing Solutions
 
 CI-Cost is the existing optimization comparator represented by Arm B. Arm A provides the original workflow reference, while Arm C represents the combined RAG + LLM approach. The CSV supports the following paired comparison within the selected complete subset:
 
@@ -59,7 +47,7 @@ CI-Cost is the existing optimization comparator represented by Arm B. Arm A prov
 | C versus A | 87.56% | 9.22% | 3.23% |
 | C versus B | 82.03% | 11.06% | 6.91% |
 
-C has lower elapsed medians than B in 82.03% of retained complete comparisons and achieves a 10.39% mean repository-level reduction. This proportion describes the 217 complete comparisons in the attached dataset.
+C has lower elapsed medians than B in 82.03% of retained complete comparisons and achieves a 10.39% mean repository-level reduction.
 
 The largest retained C-versus-B percentage reductions are:
 
@@ -71,7 +59,7 @@ The largest retained C-versus-B percentage reductions are:
 | auth0/ruby-auth0 | 63 | 38 | 39.68% |
 | mstange/samply | 524 | 327 | 37.60% |
 
-## 4.5 Statistical Analysis
+## 4.4 Statistical Analysis
 
 The unit of analysis is a repository, using its median of three comparable repetitions per effective arm. All paired summaries use the same complete records. Incomplete records are excluded from timing comparisons rather than assigned zero execution time.
 
@@ -87,16 +75,16 @@ The unit of analysis is a repository, using its median of three comparable repet
 
 Quartiles use linear interpolation at the 25th and 75th percentiles. The mean C-versus-B saving exceeds the median, indicating that larger improvements raise the average. The aggregate reduction of 10.72% differs from the 10.39% mean because it weights repositories by reference elapsed time.
 
-## 4.6 Discussion
+## 4.5 Discussion
 
-### 4.6.1 Key Findings
+### 4.5.1 Key Findings
 
 - In the retained complete subset, C reduces mean repository-level elapsed time by 13.41% against A and 10.39% against B.
 - The corresponding aggregate runner-time reductions are 8.97% and 7.54%, indicating that workflow-duration improvements and summed job-runtime improvements differ.
 - CI-Cost yields a mean elapsed saving of 3.32% against A in this subset.
 - C is slower than B in 11.06% of retained comparisons and tied in 6.91%.
 
-### 4.6.2 Addressing Research Questions
+### 4.5.2 Addressing Research Questions
 
 | Research question | Evidence available from this CSV | Supported interpretation                                                                                                                                                                                       |
 | --- | --- |----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|

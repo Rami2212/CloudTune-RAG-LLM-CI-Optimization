@@ -8,10 +8,8 @@ The retrieval dataset is generated from `knowledge/extracted_patterns.jsonl` and
 | --- |-------:| --- |
 | `pattern` |     16 | Literature-derived CI optimization patterns and their evidence, conditions, and source details. |
 | `experiment_example` |     49 | Experiments marked `pattern_satisfied: true` |
-| **Total retrieval-eligible records** | **74** | Every record is approved for retrieval. |
+| **Total retrieval-eligible records** | **65** | Every record is approved for retrieval. |
 
-
-Dataset snapshot (2026-10-31): `rag_dataset.jsonl` has 74 records (25 patterns + 49 experiment examples), is 2,658,800 bytes, and contains 1,016,341 searchable-text characters (mean 13,734; median 3,036 per record). Pattern text averages 1,423 characters; experiment-example text averages 20,016. Dataset counts describe generated files, not rows currently stored in Supabase.
 
 ## Full RAG record structure
 
@@ -62,6 +60,8 @@ The nested `experiment` fields in this build are: `case_id`, `record_kind`, `spl
 
 Each object in `runs` may contain: `experiment_id`, `pattern_id`, `arm`, `repeat_index`, `warmup`, `cache_regime`, `run_id`, `run_attempt`, `event`, `status`, `conclusion`, `started_at_utc`, `completed_at_utc`, `completed_at`, `workflow_elapsed_seconds`, `sum_job_runtime_seconds`, `initial_queue_seconds`, `job_names`, `job_outcomes`, `required_checks_pass`, `protocol_valid`, `failure_reason`, `assertions`, `events`, `cache_hits`, `first_failure_seconds`, `missed_failures`, `missed_failure_rate`, `held_out_mae_seconds`, `simulated_elapsed_seconds`, `simulated_work_seconds`, `scenario_pass`, and `model` when present.
 
+Pattern_satisfied: true means the example passed all applicable pattern acceptance checks, including correctness and measured runtime improvement. Separate fields such as runtime_improved record individual check outcomes.
+
 ### Artifacts and omitted metadata
 
 Each optional artifact entry has `sha256`, `encoding`, and `content`. Common artifact keys are `before`, `after`, and `diff`; scenario records may also contain `workflow_change.diff`, `before_policy.yml`, and `after_policy.yml`. Binary content is `null` with `encoding: "binary"`. Local artifact references/paths and repository identifiers are omitted. The builder also removes the requested fields `local_outcome`, `llm`, `reasons`, `protocol`, `pattern_satisfaction_scope`, repo/commit identifiers, and path metadata recursively.
@@ -81,27 +81,3 @@ Each optional artifact entry has `sha256`, `encoding`, and `content`. Common art
 | --- | --- |
 | `cloudtune_rag_documents` | One row per RAG record: document ID/type, pattern ID, title, searchable content, full JSON record, source hash, embedding model/revision, and chunk settings/count. |
 | `cloudtune_rag_chunks` | One row per text chunk: document ID/index, chunk text, token count, and `vector(1024)` embedding. |
-
-The chunks table has an HNSW cosine-distance index. The SQL also defines `upsert_cloudtune_rag_document` to replace one document and its chunks atomically, and `match_cloudtune_rag_chunks` to retrieve the closest chunks with optional pattern and model-revision filters. Row-level security is enabled; the migration grants table and RPC access to `service_role` only. Keep the service key on the trusted backend and out of client applications.
-
-**Database status:** the SQL migration is prepared, but it has not been applied and no embeddings have been uploaded yet. Run the migration in the Supabase SQL Editor (or with `scripts/embed_rag_supabase.py --setup-only`) before ingestion. The direct database host tested from this machine did not have a usable IPv6 route; the SQL Editor is the available setup path unless an IPv4-compatible session-pooler URL is configured.
-
-## Build, embed, upload, and search
-
-From the repository root in PowerShell:
-
-```powershell
-# Build/update the approved JSONL retrieval dataset
-.\.venv\Scripts\python.exe scripts\build_rag_dataset.py
-
-# After applying the SQL migration and setting SUPABASE_URL and SUPABASE_SECRET_KEY in .env
-.\.venv\Scripts\python.exe -m pip install -r requirements-rag.txt
-.\.venv\Scripts\python.exe scripts\embed_rag_supabase.py
-
-# Retrieve relevant chunks for a query
-.\.venv\Scripts\python.exe scripts\embed_rag_supabase.py --query "When should I cache dependencies in GitHub Actions?" --top-k 5
-```
-
-The first embedding run downloads the local BGE-M3 model weights. Ingestion skips unchanged records; changed records and their chunks are replaced atomically. Records missing from a later dataset are not automatically deleted. Search returns evidence chunks and cosine-similarity scores; an answer-generation model must consume those results separately.
-
-See `RUN_RAG_COMMANDS.md` for setup options, CPU/GPU flags, and connection checks.
